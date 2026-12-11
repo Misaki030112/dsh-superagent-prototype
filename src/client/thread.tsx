@@ -114,7 +114,7 @@ export function ThreadPage({ id, target }: { id: string; target?: string }) {
     if (!result.queued) notify(t('requeueAlready'))
   }, { reload })
   if (!data) return <><PageHead
-    title={t('term.thread')} />{error instanceof ApiError && error.missing ? <Hint>{t('threadNotFound')}</Hint> : <LoadState
+    title={t('term.thread')} />{error instanceof ApiError && error.missing ? <Hint>{t(id.startsWith('wecom:R:') ? 'groupNoMessages' : 'threadNotFound')}</Hint> : <LoadState
       error={error} loading />}</>
   const subscribed = new Set(data.tickets.map(ticket => ticket.id))
   // Never fold a deep-linked `target` Trigger into an automated run.

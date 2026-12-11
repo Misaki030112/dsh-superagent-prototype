@@ -66,6 +66,11 @@ export class Replies extends EnginePart {
     if (request.triggerId && !trigger) throw new UserError('unknownTrigger')
     const ticket = request.ticketId ? this.require(request.ticketId)
       : trigger ? this.repo.tickets.list().find(item => this.reaches(item, trigger)) : undefined
+    if (ticket?.groupResultId && (request.purpose === 'result' || (request.purpose === 'answer' && trigger))) {
+      const id = request.purpose === 'result' ? ticket.groupResultId : key('group-result', ticket.id, trigger!.id)
+      const status = this.options.outbox.status(id)
+      if (status) return { id, status, reused: true }
+    }
     if (request.purpose === 'result') {
       const outcome = ticket && ticketOutcome(ticket)
       const reported = !!ticket && liveTicket(ticket) && latestAssignment(ticket)?.report?.state === 'ready'
@@ -76,6 +81,12 @@ export class Replies extends EnginePart {
     // Attention replies must match the ticket's currently open question text.
     if (request.purpose === 'attention' && (!attention || attention.question !== request.question)) throw new UserError('notAttention')
     if (request.purpose === 'answer' && !trigger?.human) throw new UserError('notQuestion')
+    if (request.purpose === 'answer' && trigger) {
+      const scope = this.options.scope.scope(trigger)
+      if (scope.listened && (scope.assessment === 'group' || scope.listedOnly) && (!ticket || !this.reaches(ticket, trigger, false))) {
+        throw new UserError('noAnswer')
+      }
+    }
     const id = attention ? key('attention-reply', attention.id) : key('reply', trigger?.id ?? ticket?.id ?? '', request.text)
     const existing = this.options.outbox.status(id)
     const ready = !ticket || !trigger || ticket.answers?.includes(trigger.id)

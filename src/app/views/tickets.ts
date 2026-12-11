@@ -23,7 +23,7 @@ export function basisFacts(basis: MandateBasis, rule: Snapshot['rule']): { facts
   // Imported bases already record their follow-up in `authority`.
   if (basis.via === 'followup' && !basis.authority) facts.push({ name: 'followup' })
   if (basis.via === 'admission') facts.push({ name: 'admission', value: basis.cell })
-  const observation = basis.via === 'admission' || basis.via === 'listed' || basis.via === 'bot' ? basis.observation : undefined
+  const observation = basis.via === 'admission' || basis.via === 'listed' || basis.via === 'bot' || basis.via === 'group' ? basis.observation : undefined
   // Listed bot messages are inferred candidates regardless of where received, so only the accept mode is shown from `observation`.
   if (observation && basis.via !== 'bot') facts.push({ name: 'observation' })
   if (observation?.mode) facts.push({ name: 'mode', value: observation.mode })

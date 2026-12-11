@@ -14,6 +14,16 @@ async function at(ms: number) {
   try { await h.runtime.pump(); await h.runtime.sendReplies() } finally { vi.useRealTimers() }
 }
 
+it('accepts a 500-word WeCom reply and rejects 501 words before queuing', () => {
+  const channel = { source: 'wecom', thread: 'wecom:group', address: {} }
+  const text = Array(500).fill('消息').join(' ')
+  h.runtime.outbox.send({ id: 'allowed', kind: 'reply', channel, text })
+  expect(h.runtime.outbox.status('allowed')).toBe('pending')
+  expect(() => h.runtime.outbox.send({ id: 'too-long', kind: 'reply', channel, text: text + ' end' }))
+    .toThrow('IM message has 501 words; maximum is 500')
+  expect(h.runtime.outbox.status('too-long')).toBeUndefined()
+})
+
 it('holds every message while processing is paused, and sends it once processing resumes', async () => {
   const lark = vi.mocked(Commands.prototype.lark)
   await h.runtime.settings.pause(true, 'panel')

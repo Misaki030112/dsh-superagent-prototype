@@ -7,7 +7,7 @@ import type { Reason } from './reasons.ts'
 export type GateResult = { admissible: false; reason: string } | { admissible: true; strength: Strength; basis: MandateBasis }
 
 /** Whether a Source receives a Trigger; `observed` when it also receives messages not addressed to the agent, and `row` the receiving scope the Policy's admission table names, such as a chat. */
-export type ScopeResult = { listened: true; observed: boolean; row?: string } | { listened: false; reason: string }
+export type ScopeResult = { listened: true; observed: boolean; row?: string; assessment?: 'group'; listedOnly?: true } | { listened: false; reason: string }
 /** Source configuration as the domain sees it: listening scope per trigger or per recorded Mandate basis. */
 export interface SourceScope {
   scope(input: { source: string; meta: Record<string, unknown> }): ScopeResult
@@ -21,7 +21,7 @@ export interface Policy {
   /** Re-check a mandate's gate-layer basis under this policy, such as before an ended ticket resumes. */
   revalidate(mandate: Mandate): boolean
   /** Whether an inferred candidate may be accepted on the rules its assessment matched: assessments accept, and each rule is enabled. */
-  admitsInferred(rules: readonly string[]): boolean
+  admitsInferred(rules: readonly string[], basis?: MandateBasis): boolean
   /** How long an assessor may take before an eval is recorded as unavailable. */
   evalTimeoutMs: number
 }

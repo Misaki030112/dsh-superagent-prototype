@@ -2,9 +2,9 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { z } from 'zod'
-import { UserError, followupOwners, key, reasonText, type Decision, type DecisionKind, type EngineForMainSession, type EngineForPeople }
+import { UserError, followupOwners, key, reasonText, threadKey, type Decision, type DecisionKind, type EngineForMainSession, type EngineForPeople }
   from '../../core/index.ts'
-import { IM_WORDS, NOTE_WORDS, wordCount } from '../../infra/text.ts'
+import { IM_WORDS, NOTE_WORDS, TICKET_NOTE_WORDS, wordCount } from '../../infra/text.ts'
 import { AssessmentSchema, EvalReadSchema, WorktreeNameSchema, type MasterAssessor } from '../assessment.ts'
 import { ticketCard } from '../cards.ts'
 import { PromptConfigSchema, savePrompts, type Prompts } from '../prompts.ts'
@@ -97,6 +97,7 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
       const decision = host.engine.decide(item.trigger_id, { kind: 'accept', title: item.title!, scope: item.title!, reason: { code: 'explicitRouted' },
         acknowledgement: item.acknowledgement!, name: item.worktree_name!, ...note })
       // A Decision that created no ticket is the item's refusal; one that existed before keeps what it was accepted with.
+      if (decision.audit?.would_accept === true) return { ...fromDecision(decision), triggerIds: decision.triggerIds }
       if (decision.kind !== 'accept' || !decision.ticketId) return { refused: `Ticket was not created: ${reasonText(decision.reason)}` }
       if (decision.id === before) {
         return { decision: 'accept', reason: `Already accepted as ${decision.ticketId}; title and acknowledgement unchanged`, ticketId: decision.ticketId }
@@ -104,6 +105,13 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
       return { ...fromDecision(decision), triggerIds: decision.triggerIds }
     }
     case 'attach': {
+      const trigger = host.store.triggers.get(item.trigger_id)
+      const evaluation = trigger && host.store.threads.get(threadKey(trigger.threads[0]!))?.evaluating
+      if (evaluation?.triggerIds.includes(item.trigger_id) && evaluation.basis.via === 'group' && evaluation.basis.observation.mode === 'observe') {
+        const decision = host.engine.decide(item.trigger_id, { kind: 'ignore', evalId: evaluation.id,
+          reason: `Observe mode: would follow up on ticket ${item.ticket_id}`, audit: { proposed_ticket: item.ticket_id } })
+        return { ...fromDecision(decision), triggerIds: decision.triggerIds }
+      }
       const ticket = host.quietly(() => host.engine.attach(item.ticket_id!, item.trigger_id, item.note ?? undefined))
       return { reason: 'Attached: the ticket follows the trigger\'s thread and receives the trigger', ticketId: ticket.id }
     }
@@ -125,7 +133,7 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
 function routeTool(host: MainToolsHost): Tool {
   return tool({
     name: 'orchestrator_route',
-    description: 'Route candidates, one item each by the card\'s trigger_id, in one call: accept an explicit request as a new ticket, attach a trigger to an existing ticket, stop a ticket on a person\'s stop message, or ignore a candidate that needs no ticket or stop, as dispatch says. Items run in order and each is answered on its own; a refused item leaves the others. An inferred candidate may be ignored here; accepting one goes through orchestrator_eval_decide.',
+    description: 'Route candidates by trigger_id. Accept an explicit request or actionable group conversation as a new ticket, attach a follow-up to its ticket, stop a ticket on an authorized stop message, or ignore. For assessment=group use this tool for every decision, including questions without an @. Other inferred candidates need orchestrator_eval_decide for acceptance.',
     schema: z.object({ decisions: z.array(RouteItemSchema).min(1).max(20) }).strict(),
     execute: async ({ decisions }) => {
       const decided = new Map<string, string>()
@@ -178,7 +186,7 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
       description: 'Tell a ticket\'s worker a fact from other work, such as what another ticket found; it grants no authority.',
       schema: z.object({
         ticket_id: z.string(),
-        text: z.string().trim().min(1).refine(text => wordCount(text) <= IM_WORDS, `At most ${IM_WORDS} words`),
+        text: z.string().trim().min(1).refine(text => wordCount(text) <= TICKET_NOTE_WORDS, `At most ${TICKET_NOTE_WORDS} words`),
       }).strict(),
       execute: async args => {
         host.engine.note(args.ticket_id, args.text)

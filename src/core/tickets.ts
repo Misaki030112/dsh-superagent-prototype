@@ -109,6 +109,19 @@ export class Tickets extends EnginePart {
     // A follow-up that reached a ticket goes elsewhere only once the workers that decide it hand it back.
     this.leftToWorkers(trigger)
     const current = this.require(ticketId)
+    const scope = this.options.scope.scope(trigger)
+    if (scope.listened && (scope.assessment === 'group' || scope.listedOnly)) {
+      const thread = this.thread(trigger.threads[0]!)
+      const gate = this.policy().gate(trigger, thread, this.ticketsOnThread(thread))
+      if (!gate.admissible) throw new UserError('notAdmissible', { reason: gate.reason })
+      if (scope.assessment === 'group') {
+        if (!thread.evaluating?.triggerIds.includes(triggerId) || gate.basis.via !== 'group' || !this.policy().admitsInferred([], gate.basis))
+          throw new UserError('notAdmissible', { reason: 'Attaching requires an active group assessment in auto mode' })
+        const origin = this.source(current)?.threads[0]
+        if (!origin || threadKey(origin) !== thread.key || !thread.subscriptions.includes(ticketId) || thread.context?.includes(ticketId))
+          throw new UserError('notAdmissible', { reason: 'This ticket does not work in the originating group' })
+      }
+    }
     if (current.ended?.by === 'human') throw new UserError('ticketStopped')
     if (!liveTicket(current) && !this.policy().revalidate(current.mandate)) throw new UserError('mandateRevoked')
     return trigger

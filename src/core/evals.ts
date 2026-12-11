@@ -88,7 +88,11 @@ export class Evals extends EnginePart {
     const started = thread.pending.filter(id => accepted.has(id))
     const startedTicket = (id: string): Reason => ({ code: 'startedTicket', triggerId: id, values: { ticket: accepted.get(id)!.ticketId! } })
     if (started.length) this.ignore(thread, started, started.map(startedTicket), policy, at)
-    const triggers = thread.pending.flatMap(id => { const trigger = this.repo.triggers.get(id); return trigger ? [trigger] : [] })
+    // Two unrelated requests in a busy group need independent decisions. The thread supplies shared context.
+    const first = this.repo.triggers.get(thread.pending[0] ?? '')
+    const firstScope = first && this.options.scope.scope(first)
+    const pending = firstScope?.listened && firstScope.assessment === 'group' ? thread.pending.slice(0, 1) : [...thread.pending]
+    const triggers = pending.flatMap(id => { const trigger = this.repo.triggers.get(id); return trigger ? [trigger] : [] })
     const tickets = this.ticketsOnThread(thread)
     const reasons: Reason[] = []
     let strongest: { trigger: Trigger; strength: Strength; basis: MandateBasis } | undefined
@@ -100,16 +104,16 @@ export class Evals extends EnginePart {
       if (weaker || later) strongest = { trigger, strength: gate.strength, basis: gate.basis }
     }
     if (!strongest) {
-      if (thread.pending.length) this.ignore(thread, [...thread.pending], reasons.length ? reasons : [{ code: 'noAdmissible' }], policy, at)
+      if (pending.length) this.ignore(thread, pending, reasons.length ? reasons : [{ code: 'noAdmissible' }], policy, at)
       this.repo.threads.save(thread)
       return
     }
-    const evalId = key('eval', thread.key, policy.version, at, ...thread.pending)
+    const evalId = key('eval', thread.key, policy.version, at, ...pending)
     const deadline = new Date(Date.parse(at) + policy.evalTimeoutMs).toISOString()
     const { strength, trigger: { actor }, basis } = strongest
-    thread.evaluating = { id: evalId, threadKey: thread.key, triggerIds: thread.pending, primary: strongest.trigger.id, strength, actor, basis,
+    thread.evaluating = { id: evalId, threadKey: thread.key, triggerIds: pending, primary: strongest.trigger.id, strength, actor, basis,
       policyVersion: policy.version, startedAt: at, deadline }
-    thread.pending = []
+    thread.pending = thread.pending.slice(pending.length)
     this.repo.threads.save(thread)
     for (const trigger of triggers) {
       this.repo.triggers.saveDisposition(trigger.id, { ...(this.repo.triggers.disposition(trigger.id) ?? { fanout: [], at }), evalId })
@@ -149,7 +153,15 @@ export class Evals extends EnginePart {
     const thread = held ?? this.thread(trigger.threads[0]!)
     const evaluation = held?.evaluating ?? this.directEval(thread, trigger, outcome.kind, outcome.kind === 'stop' ? outcome.ticketId : undefined)
     // An inferred candidate is accepted only on enabled rules its assessment matched, while assessments may accept.
-    if (outcome.kind === 'accept' && evaluation.strength !== 'explicit' && !this.policy().admitsInferred(outcome.rules ?? [])) {
+    if (outcome.kind === 'accept' && evaluation.basis.via === 'group') {
+      if (!held) throw new UserError('notAdmissible', { reason: 'This group message has no pending assessment' })
+      if (evaluation.basis.observation.mode === 'observe') {
+        return this.decideEval(thread, evaluation, { kind: 'ignore', reason: { code: 'observed', values: { text: outcome.title } },
+          audit: { would_accept: true, proposal: { title: outcome.title, scope: outcome.scope, worktree_name: outcome.name } } })
+      }
+      outcome = { ...outcome, reason: { code: 'groupRouted' } }
+    }
+    if (outcome.kind === 'accept' && evaluation.strength !== 'explicit' && !this.policy().admitsInferred(outcome.rules ?? [], evaluation.basis)) {
       throw new UserError('notExplicit')
     }
     return this.decideEval(thread, evaluation, outcome)

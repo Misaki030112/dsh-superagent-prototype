@@ -86,6 +86,44 @@ The fourth command creates `~/.dsh/profiles/superagent` from the DeepSeek Harnes
 
 Run the profile-creation command only for a new installation. If the profile already exists, that command replaces it and deletes its `cordis.patch.yml`, including machine configuration. Do not use it for upgrades.
 
+### Container deployment
+
+The repository includes a Compose deployment for a self-contained DSH profile. Copy `.env.example` to `.env`, fill only the credentials available now, and start it with:
+
+```sh
+docker compose up -d --build
+docker compose ps
+```
+
+Sign in to GitHub as the agent inside the running container. Compose keeps the login with the DSH profile in the `dsh-home` volume.
+
+```sh
+docker compose exec dsh-superagent gh auth login --hostname github.com --git-protocol https --web
+docker compose exec dsh-superagent gh api user --jq .login
+```
+
+For unattended login with an existing agent token in `GH_TOKEN`, pipe it into `gh auth login` once.
+
+```sh
+printf '%s\n' "$GH_TOKEN" | docker compose exec -T dsh-superagent gh auth login --hostname github.com --git-protocol https --with-token
+```
+
+Open the local login URL printed by `docker compose logs dsh-superagent`. The host port defaults to 3082. If you set `DSH_PORT`, use that port in the URL. In Superagent settings, set the GitHub CLI to `/usr/bin/gh` and select the repository the agent can push to. Configure a model provider in DSH before sending work.
+
+On its first start Compose initializes the web profile. To reuse an existing profile, configure its webserver to listen on `0.0.0.0:3082`, set the Superagent state directory to `/data/state`, and enable the desired sources in its profile patch. The host publishes the panel on loopback. The `dsh-state` volume holds tickets and message history. `docker compose --profile verify run --rm verify` runs the typecheck, tests and bundle build in the same image.
+
+### WeCom via Meerkat
+
+In the ignored `.env` file, set `WECOM_PLATFORM_URL` to the HTTPS base URL of your Meerkat instance, `WECOM_PLATFORM_ACCOUNT_ID` to the ID of the logged-in WeCom account, and `WECOM_PLATFORM_API_TOKEN` to its Bearer Token. Scope the token to that account with `account_ids`. Intake requires `read`. Sending replies also requires `send`. Use your platform's API reference to provision the account credential.
+
+Compose enables the WeCom plugin in a new profile. For an existing profile, enable `dsh-superagent-wecom`. In **Settings → Sources → WeCom**, enable direct messages and select **Receive all account groups**, or add the `R:` conversation IDs of the groups to watch. The consumer reads the account feed and applies these rules locally. Keep the conversation ID exactly as returned by the platform, including numeric peer IDs for direct chats.
+
+Enable **Assess incoming group messages** to consider messages from every member in the selected groups, including messages without a mention. In **Settings → Eval**, select **Auto** to start or continue tickets when the conversation calls for action. **Observe** records the assessment for review. The WeCom direct-message allowlist controls who can request work in private.
+
+The first successful poll starts at the current feed head. The Source saves the cursor after processing the page and resumes from that position after a restart. This requires active sync ingest on the Meerkat account. A `409 sync_ingest_required` response means the account's collector needs activation on Meerkat. API authentication and account health appear on the WeCom Source card.
+
+Older installations can still use their archive or AI-bot credentials. The Meerkat configuration selects the account feed for message intake.
+
 ## Machine configuration
 
 Copy [examples/profile.cordis.patch.yml](../examples/profile.cordis.patch.yml) to `~/.dsh/profiles/superagent/cordis.patch.yml`, replacing that file, and replace every `<placeholder>`. For Feishu, also enable the `dsh-superagent-feishu` entry there. The `webserver` entry sets the panel's port.

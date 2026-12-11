@@ -73,12 +73,15 @@ function SourcePart({ source, part, saved, dirty, onChange, reload }: {
 }) {
   const { t, call, notify } = usePanel()
   const policy = source.policy!
+  const assessGroups = source.kind === 'wecom' && source.value.config.assessGroupMessages === true
   const sync = policy.sync
   const run = useAction(() => call('POST policy-sync/:id', { id: source.id }), { reload })
   // Syncing saves the Policy block, so require unsaved edits to be saved or discarded first.
   const syncNow = () => { if (dirty) notify(t('syncNeedsSave')); else void run.run() }
   return <div className="dt-part">
-    {policy.fields.map(field => <SourceField key={field.key} field={field} value={part[field.key]} saved={saved[field.key]} fact={undefined}
+    {policy.fields.map(field => <SourceField key={field.key} field={assessGroups && field.key === 'allowed'
+      ? { ...field, label: { zh: '可以在私聊里派工的人', en: 'People who can request work in direct messages' } } : field}
+      value={part[field.key]} saved={saved[field.key]} fact={undefined}
       labels={source.labels}
       onChange={next => onChange({ ...part, [field.key]: next })} />)}
     {sync && <div className="dt-row-buttons">
@@ -87,7 +90,8 @@ function SourcePart({ source, part, saved, dirty, onChange, reload }: {
       {sync.health?.state === 'ready' && sync.health.at && <LabelValue label={t('syncDone')} value={when(sync.health.at, t('lang'))} />}
       {sync.health?.state === 'error' && <span className="dt-error dt-clamp">{sync.health.detail}</span>}
     </div>}
-    {policy.rows ? <AdmissionTable rows={policy.rows} labels={source.labels} table={(part.admission ?? {}) as AdmissionTable}
+    {assessGroups ? <Section title={t('wecomGroupHandling')}><Hint>{t('wecomGroupHandlingHint')}</Hint></Section>
+      : policy.rows ? <AdmissionTable rows={policy.rows} labels={source.labels} table={(part.admission ?? {}) as AdmissionTable}
       explicit={localized(t, policy.explicit)}
       onChange={admission => onChange({ ...part, admission })} />
       : <div className="dt-field"><span className="dt-field-head">{t('explicitRequest')}</span><span>{localized(t,
