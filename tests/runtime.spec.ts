@@ -21,6 +21,8 @@ import { SettingsSchema, policyVersion, type SettingsOrigin } from '../src/polic
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { feishuKind } from '../src/sources/feishu.ts'
 import { githubKind, pollRound } from '../src/sources/github.ts'
+import { wecomKind } from '../src/sources/wecom.ts'
+import { account, group, time } from './fixtures/meerkat.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
 import { UserError, key, runningAssignment, said, threadKey, waitsForPerson, type Trigger } from '../src/core/index.ts'
 import { feishuTrigger } from '../src/sources/feishu.ts'
@@ -215,6 +217,33 @@ beforeEach(async () => {
   deliveries.mockClear()
 })
 afterEach(async () => { expect(controller.prompt).not.toHaveBeenCalled(); await runtime?.stop(); vi.restoreAllMocks(); rmSync(directory, { recursive: true, force: true }) })
+
+it('routes an unmentioned group question with the routing tool and queues the worker’s public answer to its original message', async () => {
+  const send = vi.fn<NonNullable<typeof wecomKind.channel>['send']>().mockResolvedValue('sent')
+  runtime.sources.register({ ...wecomKind, channel: { ...wecomKind.channel!, allowed: () => true, send } })
+  const settings = runtime.store.settings()
+  runtime.store.saveSettings({ ...settings, policy: { ...settings.policy, rules: [] }, sources: {
+    ...settings.sources, wecom: { enabled: true, config: { assessGroupMessages: true, allGroups: true, allowReplies: true } },
+  } })
+  const trigger: Trigger = { id: 'group-question', source: 'wecom', at: time, human: true, actor: { source: 'wecom', id: '204' },
+    threads: [{ source: 'wecom', id: group }], text: '这个项目最低支持哪个 Node 版本？', meta: { roomId: group, chatId: group, accountId: account },
+    channel: { source: 'wecom', thread: group, address: { accountId: account, chatId: group, localId: '8', transport: 'meerkat' } } }
+  vi.stubEnv('WECOM_PLATFORM_ACCOUNT_ID', account)
+  try {
+    await receive(trigger)
+    expect(relays(runtime.masterId).at(-1)).toMatchObject({ kind: 'candidate', trigger_id: trigger.id, strength: 'explicit',
+      assessment: 'group', decide_with: 'orchestrator_route', allowed_actions: ['accept', 'attach', 'ignore'] })
+    const acknowledgement = '我来查一下最低支持的 Node 版本。'
+    const accepted = await route({ kind: 'accept', trigger_id: trigger.id, title: '查 Node 版本', worktree_name: 'node-version', acknowledgement })
+    const ticket = runtime.store.tickets.get((accepted.ticket as { ticket_id: string }).ticket_id)!
+    expect(ticket.mandate).toMatchObject({ strength: 'inferred', basis: { via: 'group' } })
+    expect(mandateInstructions(ticket.mandate)).toBe('')
+    const publicAnswer = '项目要求 Node 22.19.0 或更新的 22.x，或 24.0.0 及以上版本。'
+    expect(await runTool(`worker-${ticket.id}`, 'orchestrator_report', { state: 'ready', summary: 'Read package.json', group_reply: publicAnswer }))
+      .toMatchObject({ reported: true, notification: 'group_reply_queued' })
+    expect(send.mock.calls.map(([, msg]) => [msg.channel, msg.text])).toEqual([[trigger.channel, acknowledgement], [trigger.channel, publicAnswer]])
+  } finally { vi.unstubAllEnvs() }
+})
 
 it('relays an explicit member mention as a candidate and creates the ticket, acknowledgement, subscription and worker on accept', async () => {
   const { trigger, ticket, sessionId } = await acceptedTicket()

@@ -1,7 +1,7 @@
 /** Executor Session tools for reading ticket context, acknowledging requests, managing threads, handing back out-of-scope triggers, and reporting status. */
 import { z } from 'zod'
 import { liveTicket, type EngineForExecutor, type Ticket } from '../../core/index.ts'
-import { checkedImText, IM_WORDS } from '../../infra/text.ts'
+import { checkedImText, IM_WORDS, WECOM_REPLY_WORDS } from '../../infra/text.ts'
 import { claimPull, readPull } from '../../sources/github-pull.ts'
 import type { SourceContext } from '../../sources/host.ts'
 import { readResource, type ResourceHost } from '../resources.ts'
@@ -74,8 +74,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
     }),
     tool({
       name: 'orchestrator_report',
-      description: 'Report progress, ready, blocked, failed or dropped, as the work and handoff sections say.' + (group
-        ? ' For this group ticket, ready must include group_reply: the finished answer or result suitable for posting directly in the original group.' : ''),
+      description: 'Report progress, ready, blocked, failed or dropped, as the work and handoff sections say.',
       schema: z.object({
         state: z.enum(['progress', 'ready', 'blocked', 'failed', 'dropped']),
         summary: z.string().min(1),
@@ -83,7 +82,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         question_for_trigger_id: z.string().optional().describe('With human_action: the human message that raised the question, which is asked where that person wrote.'),
         pr_number: z.number().int().positive().nullish().describe(`The ticket's PR: its source PR, or one by ${host.github.deployment.github.login} from a branch named after this ticket (DSH_SUPERAGENT_NAME).`),
         reply_to_trigger_id: z.string().optional().describe('The explicit human question this report answers; never for ordinary progress.'),
-        ...group ? { group_reply: z.string().trim().min(1).max(20000).optional().describe(`Required with ready. The host sends this text to the original WeCom group. Answer the people in their language, in at most ${IM_WORDS} words. Keep internal notes in summary.`) } : {},
+        ...group ? { group_reply: z.string().trim().min(1).max(20000).optional().describe(`Public answer sent to the originating WeCom group. Required for ready, at most ${WECOM_REPLY_WORDS} words.`) } : {},
       }).strict(),
       execute: async (args, signal) => {
         const current = host.store.tickets.get(ticketId)
@@ -95,7 +94,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
           if (refused) throw new Error(refused)
           const report = { state: args.state, summary: args.summary, ...(args.human_action !== undefined ? { question: args.human_action } : {}),
             ...(args.question_for_trigger_id ? { askedBy: args.question_for_trigger_id } : {}),
-            ...(typeof args.group_reply === 'string' ? { groupReply: checkedImText(args.group_reply) } : {}),
+            ...(typeof args.group_reply === 'string' ? { groupReply: checkedImText(args.group_reply, WECOM_REPLY_WORDS) } : {}),
             ...(args.reply_to_trigger_id ? { answers: args.reply_to_trigger_id } : {}) }
           const updated = host.engine.report(ticketId, report)
           const relay = report.groupReply ? undefined : reportRelay(updated, report)
