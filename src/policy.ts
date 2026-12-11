@@ -109,12 +109,21 @@ export type SettingsSave = SettingsBlock | 'pause'
 export type SettingsOrigin = 'panel' | 'tool' | 'sync'
 
 export const POLICY_REVISION = 'mandate-v3'
+const groupRooms = z.array(z.object({ roomId: z.string() })).catch([])
+function groupAssessmentScope(settings: Settings): 'all' | string[] | undefined {
+  const wecom = settings.sources.wecom
+  if (!wecom?.enabled || wecom.config.assessGroupMessages !== true) return undefined
+  if (wecom.config.allGroups === true) return 'all'
+  return groupRooms.parse(wecom.config.rooms).map(room => room.roomId).sort()
+}
 /**
  * Compute a version hash for settings that affect work authorization.
  * Changes to models, concurrency, pause state, or polling intervals do not invalidate existing decisions.
  */
 export function policyVersion(settings: Settings): string {
-  return key(POLICY_REVISION, JSON.stringify({ rules: settings.policy.rules, mode: settings.eval.mode, sources: settings.policy.sources }))
+  // Outstanding group evaluations must be reconsidered when the set of groups authorized to originate work changes.
+  const groupScope = groupAssessmentScope(settings)
+  return key(POLICY_REVISION, JSON.stringify({ rules: settings.policy.rules, mode: settings.eval.mode, sources: settings.policy.sources, groupScope }))
 }
 export function allowedSender(settings: Settings, actor: ActorRef): z.infer<typeof AllowedSchema> | undefined {
   return settings.policy.sources[actor.source]?.allowed.find(entry => sameName(entry.id, actor.id))
@@ -125,6 +134,7 @@ export function listedBot(settings: Settings, actor: ActorRef): z.infer<typeof A
   return bots.find(entry => sameName(entry.id, actor.id))
 }
 export const anyoneAllowed = (settings: Settings): boolean => Object.values(settings.policy.sources).some(part => part.allowed.length > 0)
+  || (settings.eval.mode === 'auto' && !!groupAssessmentScope(settings)?.length)
 const senderName = (entry: z.infer<typeof AllowedSchema>): string => entry.name || entry.id
 
 /** Check whether a thread has tickets of its own (excluding context-only subscriptions). */
@@ -167,11 +177,17 @@ export function policyEffects(tickets: readonly Ticket[], old: Settings, now: Se
 export function settingsPolicy(settings: Settings, sources: SourceScope): Policy {
   const version = policyVersion(settings)
   const mode = settings.eval.mode
+  const groupEnabled = (basis: Mandate['basis']) => {
+    if (!basis.source || !basis.scope) return false
+    const scope = listened(sources, basis.source, basis.scope)
+    return scope.listened && scope.observed && scope.assessment === 'group'
+  }
   /** Gate non-human triggers: only listed bots (as inferred candidates) and senderless system/CI events may pass; other bots are rejected. */
   const machineGate = (trigger: Trigger): GateResult => {
     const bot = trigger.actor.id ? listedBot(settings, trigger.actor) : undefined
     if (trigger.actor.id && !bot) return { admissible: false, reason: 'not_human' }
     const scope = listened(sources, trigger.source, trigger.meta)
+    if (scope.listened && (scope.assessment === 'group' || scope.listedOnly)) return { admissible: false, reason: 'not_human' }
     if (!scope.listened || !(trigger.addressed || scope.observed)) return { admissible: false, reason: 'not_human' }
     const recorded = { source: trigger.source, scope: trigger.meta, ...scope.row === undefined ? {} : { row: scope.row } }
     const addressed = trigger.addressed ? { addressed: trigger.addressed } : {}
@@ -192,8 +208,15 @@ export function settingsPolicy(settings: Settings, sources: SourceScope): Policy
       if (!trigger.human) return machineGate(trigger)
       const allowed = allowedSender(settings, trigger.actor)
       const scope = listened(sources, trigger.source, trigger.meta)
+      if (!scope.listened && trigger.source === 'wecom') return { admissible: false, reason: scope.reason }
+      if (scope.listened && scope.listedOnly && !allowed) return { admissible: false, reason: 'not_a_member' }
       const row = scope.listened ? scope.row : undefined
       const recorded = { source: trigger.source, scope: trigger.meta, ...row === undefined ? {} : { row }, ...allowed ? { sender: senderName(allowed) } : {} }
+      if (scope.listened && scope.observed && scope.assessment === 'group') {
+        if (mode === 'off') return { admissible: false, reason: 'admission_ignored' }
+        return { admissible: true, strength: 'inferred', basis: { ...recorded, via: 'group',
+          ...trigger.addressed === 'mention' ? { addressed: 'mention' } : {}, observation: { mode } } }
+      }
       if (allowed && trigger.addressed) return { admissible: true, strength: 'explicit', basis: { ...recorded, via: 'addressed', addressed: trigger.addressed } }
       const cell = admissionCell(!!allowed, !!trigger.addressed)!
       // Unaddressed messages only use the admission table when the Source observes all messages in that scope.
@@ -209,13 +232,16 @@ export function settingsPolicy(settings: Settings, sources: SourceScope): Policy
       if (admission === 'inferred' && mode !== 'off') return { admissible: true, strength: 'inferred', basis: { ...basis, observation: { mode } } }
       return { admissible: false, reason: !allowed ? 'not_a_member' : receivable && admission === 'ignore' ? 'admission_ignored' : 'no_mention' }
     },
-    admitsInferred: rules => mode === 'auto' && rules.length > 0 && rules.every(id => settings.policy.rules.some(rule => rule.enabled && rule.id === id)),
+    admitsInferred: (rules, basis) => mode === 'auto' && (basis?.via === 'group' ? groupEnabled(basis)
+      : rules.length > 0 && rules.every(id => settings.policy.rules.some(rule => rule.enabled && rule.id === id))),
     revalidate(mandate: Mandate) {
       // Revalidation rules follow docs/002 (Eval path; Resume revalidates).
       const { basis } = mandate
       const { source } = basis
       const current = source && basis.scope ? listened(sources, source, basis.scope) : undefined
       if (current && !current.listened) return false
+      if (current?.listened && current.listedOnly && !allowedSender(settings, mandate.actor)) return false
+      if (basis.via === 'group') return mandate.strength === 'inferred' && mode === 'auto' && groupEnabled(basis)
       const rulesOn = (rules: string[] | undefined) => (rules ?? []).every(id => settings.policy.rules.some(rule => rule.enabled && rule.id === id))
       // Explicit follow-ups remain valid; inferred follow-ups require auto mode and enabled matched rules.
       if (basis.via === 'followup') return mandate.strength === 'explicit' || (mode === 'auto' && rulesOn(basis.rules))

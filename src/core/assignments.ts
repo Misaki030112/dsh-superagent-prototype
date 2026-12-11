@@ -1,8 +1,8 @@
 /** What the Executor and its workers report about the Assignments that run tickets. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { latestAssignment, liveTicket, runningAssignment } from './model.ts'
-import type { ReportState, Ticket } from './model.ts'
+import { latestAssignment, liveTicket, runningAssignment, threadKey } from './model.ts'
+import type { ChannelRef, ReportState, Ticket } from './model.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Replies } from './replies.ts'
 import { automatic, type Tickets } from './tickets.ts'
@@ -17,8 +17,18 @@ export interface WorkerReport {
   askedBy?: string
   /** The person's question this report answers, which the worker thereby takes up; authorizes the main Session to send an answer reply. */
   answers?: string
+  /** Public text addressed to the originating group, supplied separately from the internal summary. */
+  groupReply?: string
 }
 const RECOVERY_NOTE = 'The host restarted during this ticket. Inspect the current worktree, git history and GitHub state before continuing. Do not repeat an already completed external operation. Finish the original assignment and report its status.'
+
+/** Preserve the question's own quote metadata when its delivery audience matches the originating group. */
+function groupReplyChannel(origin: ChannelRef, question?: ChannelRef): ChannelRef {
+  if (!question?.address.messageId || !origin.address.accountId || !origin.address.chatId
+    || question.source !== origin.source || question.thread !== origin.thread) return origin
+  const audienceFields = ['transport', 'accountId', 'chatId', 'roomId', 'platformUrl', 'direct']
+  return audienceFields.every(field => origin.address[field] === question.address[field]) ? question : origin
+}
 
 /**
  * Assignments records what the Executor and its workers report about the Assignments that run tickets: one started, Inputs
@@ -107,6 +117,11 @@ export class Assignments extends EnginePart {
     }
     if (report.askedBy && !person(report.askedBy, true)) throw new UserError('notAsker')
     if (report.answers && !person(report.answers, false)) throw new UserError('notAnswerable')
+    const origin = ticket.mandate.basis.via === 'group' ? this.source(ticket) : undefined
+    const group = origin?.channel
+    if (group && report.state === 'ready' && !report.groupReply?.trim()) throw new Error('A ready WeCom group result needs group_reply: the short answer or outcome to send to the original group.')
+    if (report.groupReply && (!group || report.state !== 'ready')) throw new Error('group_reply is only for a ready result in its originating group.')
+    if (origin && report.answers && report.groupReply && !this.repo.triggers.get(report.answers)?.threads.some(ref => threadKey(ref) === threadKey(origin.threads[0]!))) throw new UserError('notAnswerable')
     const assignment = runningAssignment(ticket) ?? latestAssignment(ticket)
     if (!assignment) throw new UserError('unknownAssignment')
     if (assignment.state === 'ended') throw new UserError('assignmentEnded')
@@ -124,11 +139,20 @@ export class Assignments extends EnginePart {
     if (report.answers && !ticket.answers?.includes(report.answers)) ticket.answers = [...ticket.answers ?? [], report.answers]
     if (report.answers) this.takeUp(ticketId, report.answers)
     if (report.state === 'blocked' || report.state === 'failed') ticket.undelivered = ticket.undelivered.filter(id => !automatic(ticket.inputs.find(input => input.id === id)))
-    this.repo.tickets.save(ticket)
     // A ticket that follows Threads ends with them: a ready report ends it only once followsDone holds, with that outcome.
     const ready = !ticket.follows?.length ? 'completed' : this.tickets.followsDone(ticket)?.outcome
     // A dropped report after a close the ticket deferred ends it as the close did, which its final notice tells.
     const outcome = report.state === 'dropped' ? this.tickets.followsDone(ticket)?.outcome ?? 'dropped' : report.state === 'ready' ? ready : undefined
+    if (origin && group && report.groupReply) {
+      const inGroup = (id: string) => this.repo.triggers.get(id)?.threads.some(ref => threadKey(ref) === threadKey(origin.threads[0]!))
+      const input = ticket.inputs.findLast(item => item.kind === 'trigger' && item.human && !item.context
+        && (item.readAt || (item.readAt === undefined && item.deliveredAt)) && inGroup(item.triggerId))
+      const triggerId = report.answers ?? (input?.kind === 'trigger' ? input.triggerId : origin.id)
+      ticket.groupResultId = key('group-result', ticket.id, triggerId)
+      const channel = groupReplyChannel(group, this.repo.triggers.get(triggerId)?.channel)
+      this.options.outbox.send({ id: ticket.groupResultId, ticketId: ticket.id, channel, kind: 'reply', text: report.groupReply })
+    }
+    this.repo.tickets.save(ticket)
     if (outcome) this.tickets.end(ticketId, 'executor', outcome, at)
     return this.require(ticketId)
   }

@@ -75,6 +75,10 @@ export abstract class EnginePart {
   }
   protected source(ticket: Ticket): Trigger | undefined { return this.repo.triggers.get(ticket.origin.triggerId) }
   protected reaches(ticket: Ticket, trigger: Trigger, context = true): boolean {
+    const scope = this.options.scope.scope(trigger)
+    if (scope.listened && (scope.assessment === 'group' || scope.listedOnly)) {
+      return ticket.origin.triggerIds.includes(trigger.id) || ticket.inputs.some(input => input.kind === 'trigger' && input.triggerId === trigger.id && (context || !input.context))
+    }
     return reached(ticket, trigger, k => this.repo.threads.get(k), context)
   }
 }

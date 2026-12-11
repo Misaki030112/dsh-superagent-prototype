@@ -1,6 +1,7 @@
 /** Word counting and string formatting utilities for IM message limits and templates. */
 const words = new Intl.Segmenter('zh', { granularity: 'word' })
-export const IM_WORDS = 100
+export const IM_WORDS = 500
+export const TICKET_NOTE_WORDS = 100
 export const NOTE_WORDS = 30
 /** Counts word-like segments across Chinese, English, and mixed text, ignoring punctuation. */
 export function wordCount(text: string): number {

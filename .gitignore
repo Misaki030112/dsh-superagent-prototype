@@ -2,4 +2,8 @@ node_modules/
 lib/
 .artifacts/
 .env
+.env.*
+!.env.example
+.dsh/
+.state/
 coverage/

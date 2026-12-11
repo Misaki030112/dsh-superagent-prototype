@@ -7,6 +7,22 @@ import { usePanel, mount, remount, settle, all, find, tab, click, type, text, fi
 import { server, problemOf, droppedReply } from './fixtures/panel-server.ts'
 
 usePanel()
+it('saves the selected WeCom group name and opens its received messages independently of Ticket subscriptions', async () => {
+  server.settings.sources.wecom = { enabled: true, config: { allGroups: true, rooms: [] } }
+  server.joined = { 'R:123': '研发讨论' }
+  at({ page: 'settings', query: { group: 'source' } })
+  await mount()
+  const card = document.querySelector<HTMLFormElement>('#dt-source-wecom')!
+  await click([...card.querySelectorAll('button')].find(button => button.textContent === '添加')!)
+  await type(card.querySelector('select[aria-label="选择已发现的群"]')!, 'R:123')
+  expect(card.querySelector<HTMLInputElement>('input[aria-label="群名"]')?.value).toBe('研发讨论')
+  await act(async () => { card.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) }); await settle()
+  expect(server.settings.sources.wecom.config.rooms).toEqual([{ roomId: 'R:123', name: '研发讨论' }])
+  await click(card.querySelector('button[aria-label="查看「研发讨论」收到的消息"]')!)
+  expect(server.requests.some(request => request.path.startsWith('threads/wecom:R:123?'))).toBe(true)
+  expect(text()).toContain(zh.groupNoMessages)
+})
+
 it('shows each Source\'s state on the Source status and opens its settings from a setup problem', async () => {
   await mount()
   await click(zh['tab.source'])

@@ -88,7 +88,8 @@ export const sourceTrigger = (host: { store: Pick<Store, 'triggers'> }, ticket: 
  * Returns additional system-prompt mandate instructions for a worker beyond the request: for work accepted proactively under
  * rules (`strength === 'inferred'`), restricts authorization to small internal changes within the rule scope; returns `''` for explicit requests.
  */
-export function mandateInstructions(mandate: Pick<Mandate, 'strength'>): string {
+export function mandateInstructions(mandate: Pick<Mandate, 'strength'> & Partial<Pick<Mandate, 'basis'>>): string {
+  if (mandate.basis?.via === 'group') return 'This ticket arose from a group conversation. Handle the question, task or incident identified in the source conversation. Use read-only investigation for factual questions. In orchestrator_report state=ready include group_reply when the field is available. Write the actual answer or usable outcome in the group’s language. The host sends it directly to that group. Keep technical logs and internal notes in summary. Respect the original scope and any human hold.'
   return mandate.strength === 'inferred' ? 'This ticket has limited proactive authorization. Independently verify that it is a small change '
     + 'internal to one module within the accepted rule scope. If it requires public-interface or behavior changes, new interaction, product '
     + 'decisions or clarification, stop and report dropped; do not expand scope.' : ''

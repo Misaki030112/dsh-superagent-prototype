@@ -164,10 +164,11 @@ type Row = Record<string, string>
 type Column = Extract<FieldSpec, { type: 'rows' }>['columns'][number]
 const ROWS_SHOWN = 6
 const byName = ([, a]: [string, string], [, b]: [string, string]) => a.localeCompare(b)
-function RowsField({ field, value, saved, onChange, labels, refreshLabels }: {
+function RowsField({ field, value, saved, onChange, labels, refreshLabels, openMessages }: {
   field: Extract<FieldSpec, { type: 'rows' }>; value: unknown; saved: unknown; onChange: (next: unknown) => void; labels: Record<string,
     string>
   refreshLabels: (() => Promise<string[]>) | undefined
+  openMessages?: (id: string) => void
 }) {
   const { t, notify } = usePanel()
   const [open, setOpen] = useState(false)
@@ -193,11 +194,18 @@ function RowsField({ field, value, saved, onChange, labels, refreshLabels }: {
   const cell = (row: Row, index: number, column: Column) => {
     const id = row[key.key] ?? '', change = (next: string) => set(index, { ...row, [column.key]: next })
     if (column === key && (savedKeys.has(id) || (!choose && labels[id]))) {
+      if (openMessages && savedKeys.has(id)) return <button key={column.key} className="dt-textlink" type="button"
+        aria-label={t('viewGroupMessages', { name: rowName(row) })} title={t('viewGroupMessages', { name: rowName(row) })}
+        onClick={() => openMessages(id)}>{rowName(row)}</button>
       return <span key={column.key} className={labels[id] ? 'dt-row-label' : 'dt-row-label dt-mono'} title={id}>{labels[id] ?? id}</span>
     }
     if (column === key && choose) {
       return <select key={column.key} className="dt-select" aria-label={choose} required value={id}
-        onChange={event => change(event.target.value)}>
+        onChange={event => {
+          const next = event.target.value
+          if (named?.key === 'name' && (!row.name || row.name === labels[id])) set(index, { ...row, [key.key]: next, name: labels[next] ?? '' })
+          else change(next)
+        }}>
         <option value="" disabled>{choose}</option>
         {choices(id).map(([option, name]) => <option key={option} value={option}>{name}</option>)}
       </select>
@@ -237,10 +245,11 @@ function RowsField({ field, value, saved, onChange, labels, refreshLabels }: {
     </li>)}</ul>}
   </div>
 }
-export function SourceField({ field, value, saved, fact, onChange, labels, refreshLabels }: {
+export function SourceField({ field, value, saved, fact, onChange, labels, refreshLabels, openMessages }: {
   field: FieldSpec; value: unknown; saved: unknown; fact: Localized | string | undefined; onChange: (next: unknown) => void
   labels: Record<string, string>
   refreshLabels?: () => Promise<string[]>
+  openMessages?: (id: string) => void
 }) {
   const { t, navigate } = usePanel()
   const label = localized(t, field.label), hint = localized(t, field.hint)
@@ -273,6 +282,6 @@ export function SourceField({ field, value, saved, fact, onChange, labels, refre
       </small>}
     </div>
     case 'rows': return <RowsField field={field} value={value} saved={saved} onChange={onChange} labels={labels}
-      refreshLabels={refreshLabels} />
+      refreshLabels={refreshLabels} openMessages={openMessages} />
   }
 }
