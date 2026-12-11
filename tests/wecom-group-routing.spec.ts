@@ -34,6 +34,18 @@ function setup(mode: 'auto' | 'observe' | 'off') {
 afterEach(() => vi.unstubAllEnvs())
 
 describe('WeCom group routing', () => {
+  it('keeps a ticket stopped by a person closed when another group member follows up', () => {
+    const { repo, engine, receive, accept } = setup('auto')
+    receive('one', '这个项目最低支持哪个 Node 版本？')
+    engine.evaluateDue()
+    const ticketId = accept('one').ticketId!
+    engine.stopTicket(ticketId)
+    receive('two', '刚才说的 Node 版本，在 Windows 上也适用吗？', group, '308')
+    engine.evaluateDue()
+    expect(() => engine.attach(ticketId, 'two')).toThrow('A person stopped')
+    expect(repo.tickets.get(ticketId)?.ended?.outcome).toBe('stopped')
+  })
+
   it('judges each message before choosing a worker, including a different topic in a busy group', () => {
     const { repo, engine, receive, accept, send } = setup('auto')
     receive('one', '这个项目最低支持哪个 Node 版本？')

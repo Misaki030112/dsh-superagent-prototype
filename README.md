@@ -4,7 +4,7 @@
 >
 > We have adapted it for publication, so it is not identical to our internal version or the implementation described in *Exploring Super-agent Design: Towards a More Autonomous Agent System*. Some designs discussed in the article are directions for future development and are not implemented in this prototype.
 
-dsh-superagent is a proactive coding agent for one GitHub repository, packaged as a bundle for [DeepSeek Harness](https://www.deepseek.com/en/harness/). It listens to GitHub and, optionally, Feishu or WeCom. When someone allowed asks the agent for work, it opens a work item, works on it in its own agent session and directory, and answers in the original conversation, for example with a pull request. A web panel shows what needs a person.
+dsh-superagent is a proactive coding agent for one GitHub repository, packaged as a bundle for [DeepSeek Harness](https://www.deepseek.com/en/harness/). It listens to GitHub and, optionally, Feishu. When someone allowed asks the agent for work, it opens a work item, works on it in its own agent session and directory, and answers in the original conversation, for example with a pull request. A web panel shows what needs a person.
 
 It is also a way of working with an agent: **take as little human attention as possible, and give as much value as possible.** An agent that can act for a whole team can also waste a whole team's attention, so it acts only when asked or when a rule the team wrote allows it, and speaks only when someone must act or can use a result. [docs/000-philosophy.md](docs/000-philosophy.md) explains the principle and what it asks of the operator.
 
@@ -17,8 +17,6 @@ Setup has many steps, so an agent does it with you. Ask your coding agent:
 It asks one short question at a time, shows the full plan once, and then installs and configures everything. [SETUP.md](SETUP.md) is what it follows.
 
 ## Documentation
-
-For group selection, automatic ticket creation and replies, see the [WeCom configuration guide (中文)](docs/wecom.md).
 
 Read the numbered documents in order; each builds only on the ones before it.
 
@@ -33,8 +31,6 @@ Read the numbered documents in order; each builds only on the ones before it.
 - [008 Cookbook](docs/008-cookbook.md): adding a Source
 
 ## Development
-
-For a local containerized run, copy `.env.example` to `.env` and start the profile with `docker compose up -d --build`. For WeCom, set `WECOM_PLATFORM_URL`, `WECOM_PLATFORM_ACCOUNT_ID` and `WECOM_PLATFORM_API_TOKEN` to connect your Meerkat instance and account. Configure watched groups in the WeCom Source settings. See [deployment](docs/006-deployment.md) for the account and cursor settings. Run `docker compose --profile verify run --rm verify` for the repository checks.
 
 `pnpm check` runs the typecheck, the tests and the build.
 

@@ -277,7 +277,7 @@ Each model request binds the Session to the current prompt revision. The revisio
 
 Some generic modules still refer directly to GitHub or Feishu:
 
-- Outbox checks the word limit for WeCom and Feishu replies before queuing them.
+- Outbox applies the Feishu chat word limit and allows up to 500 words for a WeCom reply.
 - `src/app/links.ts` resolves Feishu message links and `repliedTo`. It and Runtime read settings with `feishuSettings`.
 - `src/app/resources.ts` reads the `feishu/` and `github/` originals; `src/app/cards.ts` uses `pullOf` for Ticket cards.
 - Runtime sends `pullEndNotices` for merged or closed Tickets.
@@ -375,11 +375,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/feishu-read.ts` | The `feishu/` reads of a Trigger's message, its root, parent and topic, and `feishuThreadContext`, which gives them to assessments with their images |
 | `src/sources/admission-context.ts` | The bounded window an assessment starts from: the first pages of a Trigger's Thread, read through its kind, and the messages around the Trigger |
 | `src/sources/feishu-image.ts` | Reads a Feishu message's image as an attachment for the assessing Session |
-| `src/sources/wecom.ts` | The WeCom kind and plugin entry, with Meerkat account intake, conversation policy, and the legacy archive and bot transports |
-| `src/sources/wecom-trigger.ts` | WeCom archive and AI-bot messages as quiet or addressed Triggers, with stable message IDs and channels |
-| `src/sources/wecom-meerkat.ts` | Reads account feed pages, resolves message bodies through the events API, and checkpoints successful pages |
-| `src/sources/wecom-archive.ts` | Official WeCom archive token, message and room-name APIs, plus RSA/AES message decryption |
-| `src/sources/wecom-bot.ts` | Adapter around the official WeCom AI-bot WebSocket SDK and active message send API |
+| `src/sources/wecom.ts` | WeCom source registration, conversation scope and reply routing |
+| `src/sources/wecom-meerkat.ts` | Meerkat account feed, cursor checkpoints and quoted replies with delivery receipts |
 | `src/client/index.tsx` | The client plugin entry: the sidebar entry, the main panel and the page in DeepSeek Harness's Plugin Manager |
 | `src/client/app.tsx` | The panel: header, search, glossary, tabs and the page of the current route |
 | `src/client/provider.tsx` | What every page reads from its host: copy, calls, navigation, notices, the state poll, and `restart`, which reads the state quickly while dsh-superagent restarts |
@@ -417,7 +414,6 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/wecom-group-scope.spec.ts` | Checks natural group conversations through the WeCom Source and the admission policy, with selected rooms or all groups enabled |
 | `tests/wecom-group-routing.spec.ts` | Checks how group assessment routes a request, a follow-up and ordinary chat in each intake mode |
 | `tests/wecom-meerkat.spec.ts` | Meerkat feed ingestion, direct and group routing, replay and checkpoint failures |
-| `tests/wecom.spec.ts` | WeCom archive and bot translation, archive decryption, and configured room scope |
 | `tests/commands.spec.ts` | CLI calls as the deployment's accounts, the Channels' answers, and repository-scoped GitHub calls |
 | `tests/feishu-read.spec.ts`, `tests/github-read.spec.ts` | Feishu and GitHub reads |
 | `tests/admission-context.spec.ts`, `tests/feishu-image.spec.ts` | The Thread window of assessments, and Feishu image reads |
@@ -555,7 +551,7 @@ Settings and prompt saves return the saved configuration. Policy sync returns th
 - A Thread window: the first five messages and five on either side of the Trigger. Messages use `{id, from, at, text}`, normally limited to 400 characters, or 1,200 for the two on either side. Truncated messages include `chars`; image references use `images`.
 - Other loaded messages as `{id, from, preview}` stubs of 50 characters. `orchestrator_eval_read` expands them by id.
 
-Ticket cards use the closed `TICKET_STATES` set from `src/app/cards.ts`: an open stage such as `person/review` or `working/queued`, or an ended outcome. Acknowledgements are limited to 500 words whether submitted through accept, assessment or `orchestrator_ack`.
+Ticket cards use the closed `TICKET_STATES` set from `src/app/cards.ts`: an open stage such as `person/review` or `working/queued`, or an ended outcome. Acknowledgements are limited to 100 words whether submitted through accept, assessment or `orchestrator_ack`.
 
 ### Read resources
 
