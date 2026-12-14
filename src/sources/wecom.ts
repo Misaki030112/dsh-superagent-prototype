@@ -1,12 +1,15 @@
-/** WeCom account feed, conversation scope and reply channel backed by Meerkat. */
+/** WeCom webhook, conversation scope and reply channel backed by Meerkat. */
+import type {} from '@deepseek-ai/dsh-host-webserver'
+import type AttachmentStore from '@deepseek-ai/dsh-attachment'
+import type {} from '@deepseek-ai/dsh-llm'
 import type { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
 import type { SourceContext } from './host.ts'
 import type { FieldSpec, SourceKind } from './kind.ts'
 import { health, sourceContext } from './host.ts'
 import {
-  listMeerkatRooms, meerkatConfigFromEnv, meerkatMessageText, MeerkatHttpError, pollMeerkat, readMeerkatMessage,
-  sendMeerkatText, wecomState, type MeerkatConfig, type MeerkatEvent, type MeerkatMessage, type WeComQuote, type WeComStoredMessage,
+  listMeerkatRooms, meerkatConfigFromEnv, meerkatMessageText, inbound, readWebhook, webhookPath, readMeerkatMessage,
+  sendMeerkatText, saveMeerkatImages, wecomState, type MeerkatConfig, type Webhook, type MeerkatMessage, type WeComQuote, type WeComStoredMessage, type WeComImage,
 } from './wecom-meerkat.ts'
 import { KV } from '../kv.ts'
 import { key, type OutboundMessage, type Trigger } from '../core/index.ts'
@@ -20,11 +23,8 @@ const WeComConfigSchema = z.object({
   mentionsOnly: z.boolean().default(false),
   allowReplies: z.boolean().default(false),
   directMessages: z.boolean().default(true),
-  pageSize: z.number().int().min(1).max(500).default(100),
   contextMessages: z.number().int().min(20).max(500).default(200),
-  resetStart: z.enum(['head', 'earliest']).default('head'),
-  resetVersion: z.number().int().min(0).max(999999).default(0),
-}).strict()
+}).strip()
 export type WeComConfig = z.infer<typeof WeComConfigSchema>
 
 const missingPlatformConfig = 'Meerkat requires WECOM_PLATFORM_URL, WECOM_PLATFORM_ACCOUNT_ID and WECOM_PLATFORM_API_TOKEN'
@@ -38,7 +38,7 @@ async function receive(ctx: SourceContext, trigger: Trigger, config: WeComConfig
   for (const ref of trigger.threads) ctx.threads.describe(`${ref.source}:${ref.id}`, { label, facts: { channel: { value: { zh: '企业微信', en: 'WeCom' } } } })
 }
 
-// Older sessions use S:<vid>_<vid>; current account feeds also return the bare peer VID.
+// Direct messages can use a peer VID or an S: conversation ID.
 const isDirectChat = (chatId: string): boolean => /^\d+$|^S:\d+_\d+$/.test(chatId)
 function listensToChat(config: WeComConfig, chatId: string): boolean {
   return isDirectChat(chatId) ? config.directMessages : chatId.startsWith('R:') && (config.allGroups || !!roomConfig(config, chatId))
@@ -55,163 +55,219 @@ function sourceQuote(message: OutboundMessage): WeComQuote | undefined {
   return { localId, ...senderId ? { senderId } : {}, ...sourceTime ? { sendTime: Number(sourceTime) } : {} }
 }
 
-function feedTime(event: MeerkatEvent, message: MeerkatMessage): string {
+function messageTime(message: MeerkatMessage): string {
   const t = message.msgtime
   if (t !== undefined) {
     const date = new Date(t < 10_000_000_000 ? t * 1000 : t)
     if (Number.isFinite(date.getTime())) return date.toISOString()
   }
-  for (const value of [message.send_time, event.occurred_at, event.committed_at]) {
+  for (const value of [message.send_time, message.created_at]) {
     if (value && Number.isFinite(Date.parse(value))) return new Date(value).toISOString()
   }
   return new Date().toISOString()
 }
 
-async function receiveMeerkat(ctx: SourceContext, platform: MeerkatConfig, event: MeerkatEvent, message: MeerkatMessage): Promise<void> {
-  const { accountId } = platform
+async function receiveMeerkat(ctx: SourceContext, message: MeerkatMessage, target: string,
+  media?: { images: WeComImage[]; paths: string[]; missing: number }): Promise<void> {
+  const { account_id: accountId, chatid: chatId, event_id } = message
   const config = ctx.config<WeComConfig>(SOURCE)
-  const chatId = event.chatid
   if (!config || !listensToChat(config, chatId)) return
+  const userId = process.env.WECOM_PLATFORM_USER_ID?.trim()
+  const platform = meerkatConfigFromEnv()
   const from = message.from || message.platform?.sender?.id
-  const content = meerkatMessageText(message)
-  if (!from || from === platform.userId || !content) return
+  let content = meerkatMessageText(message)
+  if (!from || from === userId || !content) return
   const direct = isDirectChat(chatId)
-  const mentioned = !!platform.userId && message.text?.mentioned_list?.includes(platform.userId) === true
+  const mentioned = !!userId && message.text?.mentioned_list?.includes(userId) === true
   if (!direct && config.mentionsOnly && !mentioned) return
-  const at = feedTime(event, message)
-  const stored: WeComStoredMessage = { id: event.event_id, roomId: chatId, from, at, text: content, msgType: message.msgtype }
-  const stateKey = wecomState.feedMessages(accountId, chatId)
-  const messages = ctx.state.get(stateKey) ?? []
-  if (!messages.some(item => item.id === stored.id)) ctx.state.set(stateKey, [...messages, stored].slice(-config.contextMessages))
+  const id = eventId(accountId, event_id)
+  if (ctx.state.get(wecomState.recalled(id)) || ctx.triggers.get(id)) return
+  if (!media) {
+    // Keep later messages behind an image in this chat until the worker can see its attachment.
+    const queue = wecomState.images(accountId, chatId)
+    const pending = ctx.state.get(queue) ?? []
+    if (pending.length || message.msgtype === 'image' || message.msgtype === 'image_text') {
+      if (!pending.some(item => item.message.event_id === event_id)) {
+        ctx.state.set(queue, [...pending, { message, target, attempts: 0, retryAt: Date.now() }])
+      }
+      return
+    }
+  }
+  if (media) {
+    for (const image of media.images) content += '\n[' + image.key + ']'
+    for (const path of media.paths) content += '\nread_image: ' + path
+    if (media.missing) content += '\n[' + media.missing + ' 张图片未能读取]'
+  }
+  const at = messageTime(message)
+  const stored: WeComStoredMessage = { id: event_id, roomId: chatId, from, at, text: content, msgType: message.msgtype }
   await receive(ctx, {
-    id: key(SOURCE, 'meerkat', accountId, event.mutation_id), source: SOURCE, threads: [{ source: SOURCE, id: chatId }],
-    ...(config.allowReplies ? { channel: { source: SOURCE, thread: `${SOURCE}:${chatId}`, address: {
-      transport: 'meerkat', platformUrl: platform.baseUrl, accountId, chatId, roomId: chatId,
-      messageId: event.event_id, localId: event.local_id, senderId: from,
+    id, source: SOURCE, threads: [{ source: SOURCE, id: chatId }],
+    ...(config.allowReplies && platform ? { channel: { source: SOURCE, thread: `${SOURCE}:${chatId}`, address: {
+      transport: 'meerkat', platformUrl: platform.baseUrl, accountId, chatId: target, roomId: chatId,
+      messageId: event_id, localId: message.local_id, senderId: from,
       ...message.send_time && Number.isFinite(Date.parse(message.send_time))
         ? { sendTime: String(Math.floor(Date.parse(message.send_time) / 1000)) } : {}, ...(direct ? { direct: 'true' } : {}),
     } } } : {}),
     actor: { source: SOURCE, id: from }, human: true, ...(direct ? { addressed: 'direct' } : mentioned ? { addressed: 'mention' } : {}),
-    at, text: content, meta: { chatId, roomId: chatId, direct, accountId, messageId: event.event_id, localId: event.local_id,
-      msgType: message.msgtype, mutationId: event.mutation_id,
+    at, text: content, meta: { chatId, roomId: chatId, direct, accountId, messageId: event_id, localId: message.local_id,
+      msgType: message.msgtype, ...(media?.images.length ? { images: media.images } : {}),
       ...(message.platform?.sender?.name ? { fromName: message.platform.sender.name } : {}) },
   }, config)
+  if (ctx.state.get(wecomState.recalled(eventId(accountId, event_id)))) return
+  const stateKey = wecomState.messages(accountId, chatId)
+  const messages = ctx.state.get(stateKey) ?? []
+  if (!messages.some(item => item.id === stored.id)) ctx.state.set(stateKey, [...messages, stored].slice(-config.contextMessages))
 }
 
-/** Retry a small batch independently of the account cursor. Only enqueue event pointers, never raw message bodies. */
-export async function consumeFeed(ctx: SourceContext, platform: MeerkatConfig, config: WeComConfig, signal: AbortSignal,
-  listens: (config: WeComConfig, chatId: string) => boolean,
-  receive: (ctx: SourceContext, platform: MeerkatConfig, event: MeerkatEvent, message: MeerkatMessage) => Promise<void>) {
-  const account = [platform.baseUrl, platform.accountId] as const
-  const position = wecomState.feedCursor(...account), version = wecomState.reset(...account)
-  const blocked = wecomState.blocked(...account), queue = wecomState.deferred(...account)
-  const failed = wecomState.failed(...account)
-  const reset = config.resetVersion > (ctx.state.get(version) ?? 0)
-  const current = () => ctx.config<WeComConfig>('wecom')
-  const active = () => {
-    const settings = current()
-    return settings?.resetVersion === config.resetVersion && settings.resetStart === config.resetStart
-  }
-  const acceptsChat = (chat: string) => {
-    const settings = current()
-    return !!settings && listens(settings, chat)
-  }
-  const issue = ctx.state.get(blocked)
-  if (issue && !reset) throw new Error(issue)
-  const skipHistory = reset && config.resetStart === 'head'
-  const pending = skipHistory ? [] : ctx.state.get(queue) ?? []
-  const savePending = () => ctx.state.set(queue, pending.length ? pending : undefined)
-  const due = pending.filter(item => item.retryAt <= Date.now()).slice(0, 4)
-  const reads = await Promise.allSettled(due.map(({ event }) =>
-    acceptsChat(event.chatid) ? readMeerkatMessage(platform, event, signal) : undefined))
-  for (const [index, read] of reads.entries()) {
-    signal.throwIfAborted()
-    if (!active()) return { count: 0, pending: pending.length, failed: 0 }
-    const item = due[index]!, { event } = item
-    if (read.status === 'rejected' || typeof read.value === 'string') {
-      item.attempts++
-      if (read.status === 'fulfilled') item.reason = read.value as typeof item.reason
-      pending.splice(pending.indexOf(item), 1)
-      if (item.attempts >= 8) {
-        ctx.atomic(() => {
-          ctx.state.set(failed, { count: (ctx.state.get(failed)?.count ?? 0) + 1, last: item })
-          savePending()
-        })
-        continue
-      }
-      item.retryAt = Date.now() + Math.min(300_000, 2000 * 2 ** Math.min(item.attempts, 8))
-      pending.push(item)
-    } else {
-      if (read.value && acceptsChat(event.chatid)) await receive(ctx, platform, event, read.value)
-      pending.splice(pending.indexOf(item), 1)
-    }
-    savePending()
-  }
-  const cursor = reset ? undefined : ctx.state.get(position)
-  try {
-    const count = await pollMeerkat(platform, {
-      cursor, start: reset ? config.resetStart : 'head', pageSize: config.pageSize,
-      wait: pending.some(item => item.retryAt <= Date.now() + 5000) ? 2 : 25,
-      isActive: active, acceptsChat,
-      receive: async (event, message) => {
-        await receive(ctx, platform, event, message)
-        const queued = pending.findIndex(item => item.event.mutation_id === event.mutation_id)
-        if (queued >= 0) { pending.splice(queued, 1); savePending() }
-      },
-      defer(event, reason) {
-        if (pending.some(item => item.event.mutation_id === event.mutation_id)) return
-        pending.push({ event, reason, attempts: 0, retryAt: Date.now() + 2000 })
-        savePending()
-      },
-      saveCursor: next => ctx.atomic(() => {
-        ctx.state.set(position, next)
-        if (reset) {
-          if (skipHistory) ctx.state.set(queue, undefined)
-          ctx.state.set(failed, undefined)
-          ctx.state.set(version, config.resetVersion)
-          ctx.state.set(blocked, undefined)
-        }
-      }),
-    }, signal)
-    return { count, pending: pending.length, failed: ctx.state.get(failed)?.count ?? 0 }
-  } catch (error) {
-    if (cursor && error instanceof MeerkatHttpError && error.route === 'feed' &&
-        (error.problem === 'feed_reset' || error.problem === 'policy_version_changed' || error.status === 400)) {
-      const detail = error.message + '. Choose a recovery position and increment the cursor reset number in WeCom settings.'
-      ctx.state.set(blocked, detail)
-      throw new Error(detail)
-    }
-    throw error
+function eventId(account: string, event: string) { return key(SOURCE, 'meerkat', account, 'message', event) }
+
+function replyTarget(event: Extract<Webhook, { event_type: 'message' }>, userId?: string): string | undefined {
+  const { account_id, chatid, reply_target: target } = event
+  if (account_id !== target.account_id || (target.chatid && target.conversation_id)) return
+  const room = target.chatid ?? target.conversation_id
+  if (!isDirectChat(chatid)) return !target.touser && room === chatid ? room : undefined
+  const peer = target.touser
+  if (room || !peer || !isDirectChat(peer)) return
+  if (peer === chatid) return peer
+  // The same DM may be identified by the peer VID or its S: conversation.
+  const [pair, vid] = chatid.startsWith('S:') ? [chatid, peer] : [peer, chatid]
+  if (pair.startsWith('S:') && /^\d+$/.test(vid) && vid === (event.from || event.platform?.sender?.id)) {
+    const members = pair.slice(2).split('_')
+    if (members.includes(vid) && (!userId || members.includes(userId))) return peer
   }
 }
 
-async function runMeerkat(ctx: SourceContext, signal: AbortSignal): Promise<void> {
-  await ctx.ready
-  let failures = 0
-  while (!signal.aborted) {
+async function acceptWebhook(ctx: SourceContext, event: Webhook): Promise<number> {
+  const account = process.env.WECOM_PLATFORM_ACCOUNT_ID?.trim()
+  const config = ctx.config<WeComConfig>(SOURCE)
+  if (!account || !config) return 503
+  if (event.account_id !== account) return 403
+  if (event.event_type === 'message.delivered') return 204
+  if (event.event_type === 'message.recalled') {
+    const msg = event.message
+    if (msg.account_id !== account) return 403
+    const id = eventId(account, msg.event_id)
+    ctx.atomic(() => {
+      ctx.state.set(wecomState.recalled(id), true)
+      ctx.state.set(wecomState.streams(id), undefined)
+      const queue = wecomState.images(account, msg.chatid)
+      const remaining = ctx.state.get(queue)?.filter(item => item.message.event_id !== msg.event_id)
+      if (remaining) ctx.state.set(queue, remaining.length ? remaining : undefined)
+      const history = wecomState.messages(account, msg.chatid)
+      const rows = ctx.state.get(history)
+      if (rows) ctx.state.set(history, rows.filter(row => row.id !== msg.event_id))
+    })
+    return 204
+  }
+  const { chatid, event_id, local_id } = event
+  if (!inbound(event) || !listensToChat(config, chatid)) return 204
+  const sender = event.from || event.platform?.sender?.id
+  const userId = process.env.WECOM_PLATFORM_USER_ID?.trim()
+  if (!sender) return 400
+  if (sender === userId) return 204
+  const target = replyTarget(event, userId)
+  if (!target) return 400
+  const id = eventId(account, event_id)
+  if (ctx.triggers.get(id) || ctx.state.get(wecomState.recalled(id))) return 204
+  if (event.platform?.text_stream) {
+    // Meerkat freezes the first fragment. Persist just the lookup identity before acknowledging.
+    const queue = wecomState.streams(id)
+    if (!ctx.state.get(queue)) ctx.state.set(queue, {
+      account_id: account, chatid, event_id, local_id, target, sender, attempts: 0, retryAt: Date.now(),
+    })
+  } else {
+    await receiveMeerkat(ctx, event, target)
+  }
+  return 204
+}
+
+async function resolveStreams(ctx: SourceContext, platform: MeerkatConfig, signal: AbortSignal) {
+  const now = Date.now()
+  const due = ctx.state.keys(wecomState.streams).flatMap(name => {
+    const item = ctx.state.get(name)
+    return item && item.account_id === platform.accountId && item.retryAt <= now ? [{ name, item }] : []
+  }).slice(0, 4)
+  await Promise.all(due.map(async ({ name, item }) => {
     const config = ctx.config<WeComConfig>(SOURCE)
-    if (!config) { ctx.report('meerkat', health('paused', 'sourceOff')); await pause(5000, signal); continue }
+    if (!config || signal.aborted) return
+    if (!listensToChat(config, item.chatid)) { ctx.state.set(name, undefined); return }
     try {
-      const platform = meerkatConfigFromEnv()
-      if (!platform) { ctx.report('meerkat', { state: 'paused', detail: missingPlatformConfig }); await pause(5000, signal); continue }
-      const missingUser = config.mentionsOnly && !platform.userId && (config.allGroups || config.rooms.length > 0)
-      const { count, pending, failed } = await consumeFeed(ctx, platform, config, signal,
-        (settings, chatId) => listensToChat(settings, chatId) && (isDirectChat(chatId) || !settings.mentionsOnly || !!platform.userId), receiveMeerkat)
-      if (signal.aborted || !ctx.config(SOURCE)) continue
-      failures = 0
-      const warning = missingUser ? ' Groups skipped until WECOM_PLATFORM_USER_ID is set.' :
-        !platform.userId ? ' WECOM_PLATFORM_USER_ID unset, @ detection unavailable.' : ''
-      const missed = failed ? ` ${failed} reads failed after retries. Replay retained history to retry.` : ''
-      ctx.report('meerkat', { state: failed || missingUser ? 'error' : 'ready',
-        detail: `Meerkat account ${platform.accountId} connected, ${pending} pending reads.${warning}${missed}`, at: new Date().toISOString() })
-      // A nonempty page may have more events immediately available; the API long-polls when caught up.
-      if (count === 0) await pause(250, signal)
-    } catch (error) {
-      if (signal.aborted) return
-      failures++
-      ctx.report('meerkat', health('error', 'pollFailures', { count: String(failures), error: String(error) }))
-      await pause(Math.min(60_000, 1000 * 2 ** Math.min(failures - 1, 6)), signal)
+      const message = await readMeerkatMessage(platform, item, signal)
+      if (signal.aborted || !ctx.state.get(name) || !ctx.config(SOURCE)) return
+      if (typeof message !== 'string') {
+        if (message) await receiveMeerkat(ctx, message, item.target)
+        ctx.state.set(name, undefined)
+        return
+      }
+    } catch {
+      if (signal.aborted || !ctx.state.get(name)) return
     }
+    const attempts = item.attempts + 1
+    ctx.state.set(name, { ...item, attempts, retryAt: Date.now() + Math.min(300_000, 1000 * 2 ** attempts) })
+  }))
+}
+
+async function resolveImages(ctx: SourceContext, store: AttachmentStore | undefined, signal: AbortSignal) {
+  const platform = meerkatConfigFromEnv()
+  const account = process.env.WECOM_PLATFORM_ACCOUNT_ID?.trim()
+  const due = ctx.state.keys(wecomState.images).filter(name => {
+    const item = ctx.state.get(name)?.[0]
+    return item && item.retryAt <= Date.now() && item.message.account_id === account
+  }).slice(0, 4)
+  await Promise.all(due.map(async name => {
+    for (let n = 0; n < 20 && !signal.aborted; n++) {
+      const item = ctx.state.get(name)?.[0]
+      const config = ctx.config<WeComConfig>(SOURCE)
+      if (!config || !item || item.retryAt > Date.now()) return
+      const { message, target, attempts } = item
+      if (!listensToChat(config, message.chatid)) { ctx.state.set(name, undefined); return }
+      const picture = message.msgtype === 'image' || message.msgtype === 'image_text'
+      let media
+      try {
+        media = picture && platform && store ? await saveMeerkatImages(platform, message, store, signal, attempts >= 4)
+          : { images: [], missing: picture ? 1 : 0 }
+      } catch {
+        const pending = ctx.state.get(name)
+        if (!signal.aborted && pending?.[0]?.message.event_id === message.event_id) {
+          const retry = { ...item, attempts: attempts + 1, retryAt: Date.now() + 2000 * 2 ** attempts }
+          ctx.state.set(name, [retry, ...pending.slice(1)])
+        }
+        return
+      }
+      if (signal.aborted || !ctx.config(SOURCE)) return
+      if (ctx.state.get(name)?.[0]?.message.event_id !== message.event_id) continue
+      const paths = media.images.flatMap(image => store?.imageHostPath(image.ref) ?? [])
+      await receiveMeerkat(ctx, message, target, { ...media, paths })
+      const pending = ctx.state.get(name)
+      if (pending?.[0]?.message.event_id === message.event_id) ctx.state.set(name, pending.length > 1 ? pending.slice(1) : undefined)
+    }
+  }))
+}
+
+async function maintainWebhook(ctx: SourceContext, signal: AbortSignal, store: AttachmentStore | undefined): Promise<void> {
+  while (!signal.aborted) {
+    try {
+      const config = ctx.config<WeComConfig>(SOURCE)
+      const platform = meerkatConfigFromEnv()
+      if (!config) ctx.report('meerkat', health('paused', 'sourceOff'))
+      else if (!process.env.WECOM_WEBHOOK_SECRET?.trim() || !process.env.WECOM_PLATFORM_ACCOUNT_ID?.trim()) {
+        ctx.report('meerkat', { state: 'error', detail: 'Set WECOM_WEBHOOK_SECRET and WECOM_PLATFORM_ACCOUNT_ID' })
+      } else {
+        await resolveImages(ctx, store, signal)
+        if (platform) await resolveStreams(ctx, platform, signal)
+        if (signal.aborted) return
+        const pending = ctx.state.keys(wecomState.streams)
+        const missingUser = config.mentionsOnly && !process.env.WECOM_PLATFORM_USER_ID?.trim() && (config.allGroups || config.rooms.length > 0)
+        const issue = missingUser ? 'Set WECOM_PLATFORM_USER_ID for group mentions' :
+          !platform && (config.allowReplies || pending.length) ? missingPlatformConfig :
+          pending.some(name => (ctx.state.get(name)?.attempts ?? 0) >= 8) ? 'Stream reads repeatedly failed' : ''
+        ctx.report('meerkat', { state: issue ? 'error' : 'ready',
+          detail: issue || `POST ${webhookPath}, ${pending.length} pending streams`, at: new Date().toISOString() })
+      }
+    } catch {
+      if (!signal.aborted) ctx.report('meerkat', { state: 'error', detail: 'Meerkat webhook maintenance failed' })
+    }
+    await pause(2000, signal)
   }
 }
 
@@ -224,11 +280,6 @@ const fields: FieldSpec[] = [
     { key: 'name', type: 'text' as const, label: { zh: '群名', en: 'Group name' }, optional: true },
   ] },
   { key: 'directMessages', type: 'switch' as const, label: { zh: '接收私聊', en: 'Direct messages' } },
-  { key: 'pageSize', type: 'number', advanced: true, min: 1, max: 500, label: { zh: '每页消息数', en: 'Messages per page' } },
-  { key: 'resetStart', type: 'select', advanced: true, label: { zh: '重置后的读取位置', en: 'Position after reset' },
-    options: [{ value: 'head', label: { zh: '只收新消息', en: 'New only' } }, { value: 'earliest', label: { zh: '回放保留的历史', en: 'Replay retained history' } }] },
-  { key: 'resetVersion', type: 'number', advanced: true, min: 0, max: 999999, label: { zh: '游标重置序号', en: 'Cursor reset number' },
-    hint: { zh: '需要恢复时加 1 并保存。只收新消息会跳过积压，回放历史可能触发旧请求。', en: 'Increment once to reset. New only skips backlog. Replaying history may trigger old requests.' } },
   { key: 'contextMessages', type: 'number' as const, advanced: true as const, min: 20, max: 500, label: { zh: '保留上下文消息数', en: 'Retained context messages' } },
 ]
 
@@ -242,7 +293,7 @@ const createKind = (getContext: () => SourceContext | undefined): SourceKind<WeC
     context.state.set(KV.sources.labels(SOURCE), labels)
     return labels
   },
-  description: { zh: '通过 Meerkat 接收账号的私聊和群消息。', en: 'Receives direct and group messages from the account on Meerkat.' },
+  description: { zh: '通过 Meerkat Webhook 接收私聊和群消息。', en: 'Receives direct and group messages via Meerkat webhook.' },
   schema: WeComConfigSchema,
   fields,
   health: ['meerkat'],
@@ -276,11 +327,34 @@ const createKind = (getContext: () => SourceContext | undefined): SourceKind<WeC
   },
   threadContext: {
     messageId: trigger => String(trigger.meta.messageId ?? trigger.id),
+    images: text => [...new Set(Array.from(text.matchAll(/\[(wcimg_[a-f0-9]{32})\]/g), match => match[1]!))],
+    async image(agent, _commands, trigger, message, imageKey, _stateDir, signal) {
+      signal.throwIfAborted()
+      const ctx = getContext(), account = process.env.WECOM_PLATFORM_ACCOUNT_ID?.trim()
+      const config = ctx?.config<WeComConfig>(SOURCE)
+      if (!ctx || !account || !config || trigger.meta.accountId !== account ||
+          !listensToChat(config, String(trigger.meta.chatId))) throw new Error('WeCom conversation unavailable')
+      const id = eventId(account, message.id)
+      const origin = ctx.triggers.get(id)
+      const images = origin?.meta.images as WeComImage[] | undefined
+      const ref = images?.find(image => image.key === imageKey)?.ref
+      if (!ref || origin?.meta.chatId !== trigger.meta.chatId || !message.text.includes('[' + imageKey + ']') ||
+          ctx.state.get(wecomState.recalled(id))) throw new Error('Unknown WeCom image in this conversation')
+      const route = agent.session.requestHeader()?.config
+      const provider = route?.provider ?? agent.options.provider, model = route?.model ?? agent.options.model
+      const llm = agent.ctx.get('llm')
+      if (!agent.ctx.get('attachments') || !llm || !provider || !model) throw new Error('Image reading unavailable')
+      const info = await llm.resolveModelInfo(provider, model, signal)
+      if (!info.inputModalities?.includes('image')) throw new Error('Model does not support image input')
+      signal.throwIfAborted()
+      if (ctx.state.get(wecomState.recalled(id))) throw new Error('WeCom message recalled')
+      return { source_message_id: message.id, image_key: imageKey, image: ref }
+    },
     read: async (_commands, trigger, _part, cursor, config) => {
       const roomId = String(trigger.meta.roomId ?? trigger.meta.chatId ?? '')
       const messages = [] as { id: string; from: string; at: string; text: string; bot?: true }[]
       const accountId = trigger.meta.accountId
-      const stored = (typeof accountId === 'string' ? getContext()?.state.get(wecomState.feedMessages(accountId, roomId)) : undefined) ?? []
+      const stored = (typeof accountId === 'string' ? getContext()?.state.get(wecomState.messages(accountId, roomId)) : undefined) ?? []
       const start = cursor ? Number(cursor) : 0
       for (const item of stored.slice(start, start + config.contextMessages)) messages.push({ id: item.id, from: item.from, at: item.at, text: item.text, ...(item.bot ? { bot: true } : {}) })
       const next = start + messages.length < stored.length ? String(start + messages.length) : undefined
@@ -308,19 +382,40 @@ const createKind = (getContext: () => SourceContext | undefined): SourceKind<WeC
 
 export const wecomKind = createKind(() => undefined)
 export const name = 'dsh-superagent-wecom'
-export const inject = ['orchestrator']
+export const inject = ['orchestrator', 'webServer']
 export function apply(ctx: Context): void {
-  let feedContext: SourceContext | undefined
-  const kind = createKind(() => feedContext)
+  let active: SourceContext | undefined
+  const kind = createKind(() => active)
   ctx.effect(() => ctx.orchestrator.sources.register(kind), 'wecom: source kind')
   ctx.effect(() => {
     const controller = new AbortController(), context = sourceContext(ctx.orchestrator, kind)
-    feedContext = context
-    const running = runMeerkat(context, controller.signal)
+    const unregister = ctx.webServer.register({ kind: 'exact', path: webhookPath, handler: async (req, res) => {
+      let status = 503
+      try {
+        const secret = process.env.WECOM_WEBHOOK_SECRET
+        if (active && secret?.trim()) {
+          const event = await readWebhook(req, secret)
+          if (typeof event === 'number') status = event
+          else if (!controller.signal.aborted) status = await acceptWebhook(context, event)
+        }
+      } catch {
+        if (!controller.signal.aborted) context.report('meerkat', { state: 'error', detail: 'Webhook intake failed' })
+      }
+      if (status === 405) res.setHeader('Allow', 'POST')
+      if (!req.complete) res.setHeader('Connection', 'close')
+      res.writeHead(status)
+      res.end()
+    } })
+    const running = context.ready.then(() => {
+      if (controller.signal.aborted) return
+      active = context
+      return maintainWebhook(context, controller.signal, ctx.get('attachments'))
+    })
     return async () => {
+      unregister()
       controller.abort()
+      active = undefined
       await running
-      if (feedContext === context) feedContext = undefined
     }
   })
 }
