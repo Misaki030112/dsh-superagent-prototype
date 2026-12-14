@@ -26,6 +26,7 @@ function feed(events: ReturnType<typeof event>[], next_cursor: string) {
 
 export function mockPlatform(events: ReturnType<typeof event>[], mentions = new Map<number, string[]>()) {
   vi.stubEnv('WECOM_PLATFORM_ACCOUNT_ID', account)
+  vi.stubEnv('WECOM_PLATFORM_USER_ID', account)
   vi.stubEnv('WECOM_PLATFORM_URL', endpoint)
   vi.stubEnv('WECOM_PLATFORM_API_TOKEN', 'test-read-only')
   const messages = new Map(events.map(entry => [entry.local_id,
@@ -57,21 +58,23 @@ export function mockPlatform(events: ReturnType<typeof event>[], mentions = new 
 
 // Start the real Source effects with a shared KV store, as when the host restarts a plugin.
 export function start(state: Map<string, unknown>, receive: (trigger: Trigger) => Promise<void>,
-  options: { allGroups?: boolean; directMessages?: boolean; allowReplies?: boolean } = {}) {
+  options: { allGroups?: boolean; directMessages?: boolean; allowReplies?: boolean; mentionsOnly?: boolean;
+    resetVersion?: number; resetStart?: 'earliest' | 'head' } = {}) {
   const effects: (() => void | Promise<void>)[] = []
   const config = wecomKind.schema.parse({ directMessages: true, rooms: [{ roomId: group }], ...options })
   const context = { ready: Promise.resolve(), config: () => config, configured: () => true, receive,
-    threads: { describe: vi.fn() }, triggers: { get: vi.fn() }, tickets: { get: vi.fn() }, atomic: (work: () => unknown) => work(), report: vi.fn(),
-    state: { get: (key: string) => state.get(key), set: (key: string, value: unknown) => state.set(key, value), keys: () => [] } }
-  apply({ orchestrator: { context: () => context, sources: { register: vi.fn() } }, webServer: { register: vi.fn() },
+    threads: { describe: vi.fn() }, atomic: (work: () => unknown) => work(), report: vi.fn(),
+    state: { get: (key: string) => state.get(key), set: (key: string, value: unknown) => {
+      if (value === undefined) state.delete(key)
+      else state.set(key, structuredClone(value))
+    }, keys: () => [] } }
+  let registered!: typeof wecomKind
+  apply({ orchestrator: { context: () => context, sources: { register(kind: typeof wecomKind) { registered = kind } } }, webServer: { register: vi.fn() },
     effect: (open: () => (() => void | Promise<void>) | undefined) => { const close = open(); if (close) effects.push(close) },
   } as unknown as Context)
   return {
-    setStoredInput: (trigger: Trigger) => {
-      context.tickets.get.mockReturnValue({ origin: { triggerId: trigger.id, triggerIds: [trigger.id] }, inputs: [] })
-      context.triggers.get.mockReturnValue(trigger)
-    },
+    config, context: context as unknown as SourceContext, kind: registered,
     close: async () => { for (const dispose of effects.reverse()) await dispose() },
-    send: (message: OutboundMessage) => wecomKind.channel!.send(context as unknown as SourceContext, message),
+    send: (message: OutboundMessage) => registered.channel!.send(context as unknown as SourceContext, message),
   }
 }
