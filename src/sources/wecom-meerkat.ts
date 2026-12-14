@@ -100,7 +100,7 @@ export async function saveMeerkatImages(platform: MeerkatConfig, message: Meerka
   signal: AbortSignal, lastAttempt: boolean) {
   const slots = (message.msgtype === 'image' ? message.image : message.platform?.body)?.media
   // A frozen snapshot may predate media upload. A standalone image is always slot zero.
-  const count = slots?.length || 1
+  const count = message.msgtype === 'image' ? Math.max(1, slots?.length ?? 0) : slots?.length ?? 1
   const limits = store.imageLimits
   const images: WeComImage[] = []
   let remaining = limits.maxMessageImageBytes

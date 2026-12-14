@@ -229,8 +229,8 @@ async function resolveImages(ctx: SourceContext, store: AttachmentStore | undefi
       } catch {
         const pending = ctx.state.get(name)
         if (!signal.aborted && pending?.[0]?.message.event_id === message.event_id) {
-          pending[0] = { ...item, attempts: attempts + 1, retryAt: Date.now() + 2000 * 2 ** attempts }
-          ctx.state.set(name, pending)
+          const retry = { ...item, attempts: attempts + 1, retryAt: Date.now() + 2000 * 2 ** attempts }
+          ctx.state.set(name, [retry, ...pending.slice(1)])
         }
         return
       }

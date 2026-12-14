@@ -61,6 +61,38 @@ describe('WeCom image attachments', () => {
     } finally { await source.close() }
   })
 
+  it('keeps slot zero for a standalone image but skips an explicitly empty image-text list', async () => {
+    const { get, received, open } = setup()
+    const first = open()
+    try {
+      await first.post({ ...dm, image: { media: [] } })
+      await first.post({ ...message(event(13, '200'), '图文说明'), msgtype: 'image_text', platform: { body: { media: [] } } })
+    } finally { await first.close() }
+    const source = open()
+    try {
+      await waitUntil(() => received.length === 2)
+      expect(get).toHaveBeenCalledTimes(1)
+      expect(received[0]!.text).toContain('read_image:')
+      expect(received[1]!.text).not.toContain('图片未能读取')
+    } finally { await source.close() }
+  })
+
+  it('cancels a chunked image stream when the bytes exceed the attachment limit', async () => {
+    const { get, refs, open } = setup()
+    const cancel = vi.fn()
+    get.mockResolvedValueOnce(new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new Uint8Array(refs.imageLimits.maxImageBytes + 1)) },
+      cancel,
+    })))
+    const first = open()
+    try { await first.post(dm) } finally { await first.close() }
+    const source = open()
+    try {
+      await waitUntil(() => cancel.mock.calls.length > 0)
+      expect(refs.saveImage).not.toHaveBeenCalled()
+    } finally { await source.close() }
+  })
+
   it('retries missing media after restart and never downloads ignored group pictures', async () => {
     const { get, received, state, open } = setup()
     const a = open()
@@ -71,11 +103,14 @@ describe('WeCom image attachments', () => {
       expect(await a.post(message(event(13, '200'), '请看上面的图'))).toBe(204)
       expect(received).toHaveLength(0)
     } finally { await a.close() }
+    const original = a.context.state.get(a.context.state.keys(wecomState.images)[0]!)!
+    Object.freeze(original)
     get.mockResolvedValueOnce(new Response(null, { status: 404 }))
     const b = open()
     try {
       const name = b.context.state.keys(wecomState.images)[0]!
       await waitUntil(() => b.context.state.get(name)?.[0]?.attempts === 1)
+      expect(original[0]?.attempts).toBe(0)
       expect(received).toEqual([])
       state.set(name, b.context.state.get(name)!.map(item => ({ ...item, retryAt: 0 })))
     } finally { await b.close() }
@@ -458,7 +493,7 @@ describe('Meerkat webhook', () => {
       expect(await source.post(row, { timestamp: '1' })).toBe(401)
       expect(await source.post(row, { timestamp: String(Math.floor(Date.now() / 1000) + 600) })).toBe(401)
       expect(await source.post('{')).toBe(400)
-      expect(await source.post('x'.repeat(1024 * 1024 + 1))).toBe(413)
+      expect(await source.post('', { declaredBytes: 1024 * 1024 + 1 })).toBe(413)
       expect(await source.post({ ...row, account_id: 'other' })).toBe(403)
       expect(await source.post({ ...row, reply_target: { account_id: account, chatid: 'R:other' } })).toBe(400)
       expect(await source.post({ ...row, reply_target: { account_id: 'other', chatid: group } })).toBe(400)

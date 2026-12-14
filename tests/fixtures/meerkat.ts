@@ -1,5 +1,5 @@
 import { createHmac } from 'node:crypto'
-import { createServer, type RequestListener } from 'node:http'
+import { createServer, request, type RequestListener } from 'node:http'
 import { once } from 'node:events'
 import type { Context } from '@deepseek-ai/cordis'
 import { vi } from 'vitest'
@@ -88,17 +88,25 @@ export function start(state: Map<string, unknown>, receive: (trigger: Trigger) =
   } as unknown as Context)
   const listening = once(server, 'listening')
   server.listen(0, '127.0.0.1')
-  async function post(value: unknown, options: { timestamp?: string; signature?: string; method?: string; type?: string } = {}) {
+  async function post(value: unknown, options: { timestamp?: string; signature?: string; method?: string; type?: string; declaredBytes?: number } = {}) {
     await listening
     const addr = server.address()
     if (!addr || typeof addr === 'string') throw new Error('Missing test endpoint')
     const raw = typeof value === 'string' ? value : JSON.stringify(value)
     const timestamp = options.timestamp ?? String(Math.floor(Date.now() / 1000))
     const signature = options.signature ?? 'sha256=' + createHmac('sha256', secret).update(timestamp + '.' + raw).digest('hex')
-    const res = await localFetch(`http://127.0.0.1:${addr.port}${route.path}`, {
-      method: options.method ?? 'POST', body: options.method === 'GET' ? undefined : raw,
-      headers: { 'content-type': options.type ?? 'application/json', 'x-wecom-timestamp': timestamp, 'x-wecom-signature': signature },
+    const url = `http://127.0.0.1:${addr.port}${route.path}`
+    const headers = { 'content-type': options.type ?? 'application/json', 'x-wecom-timestamp': timestamp, 'x-wecom-signature': signature }
+    // An oversized declaration is rejected before upload. Sending its whole body can race the server closing the socket.
+    if (options.declaredBytes !== undefined) return new Promise<number>((resolve, reject) => {
+      const req = request(url, { method: 'POST', headers: { ...headers, 'content-length': options.declaredBytes } }, res => {
+        res.resume()
+        resolve(res.statusCode!)
+      })
+      req.on('error', reject)
+      req.end()
     })
+    const res = await localFetch(url, { method: options.method ?? 'POST', body: options.method === 'GET' ? undefined : raw, headers })
     await res.arrayBuffer()
     return res.status
   }
