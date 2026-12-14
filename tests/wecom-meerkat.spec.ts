@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { OutboundMessage, Trigger } from '../src/core/index.ts'
 import { pollMeerkat, readMeerkatMessage, wecomState, type MeerkatEvent } from '../src/sources/wecom-meerkat.ts'
 import { consumeFeed, wecomKind } from '../src/sources/wecom.ts'
-import type { SourceContext } from '../src/sources/host.ts'
+import type { SourceContext, SourceHost } from '../src/sources/host.ts'
 import { account, endpoint, event, group, head, message, mockPlatform, next, start, time } from './fixtures/meerkat.ts'
 import { deferred, waitUntil } from './fixtures/async.ts'
 
@@ -176,8 +176,33 @@ describe('Meerkat reply delivery', () => {
       await waitUntil(() => received.length === 1)
       const outbound = reply(received[0]!, 'missing-quote')
       delete outbound.channel.address.localId
-      await expect(source.send(outbound)).rejects.toThrow('Cannot locate')
+      expect(await source.send(outbound)).toBe('gone')
       expect(platform.outbound).not.toHaveBeenCalled()
+    } finally { await source.close() }
+  })
+
+  it.each([400, 413])('settles a permanently rejected reply without retrying HTTP %i', async status => {
+    const platform = mockPlatform([event(1, group)]), received: Trigger[] = []
+    const source = start(new Map(), async trigger => { received.push(trigger) }, { allowReplies: true })
+    try {
+      await waitUntil(() => received.length === 1)
+      const outbound = reply(received[0]!, 'rejected')
+      platform.outbound.mockResolvedValueOnce(new Response(null, { status }))
+      expect(await source.send(outbound)).toBe('gone')
+      expect(await source.send(outbound)).toBe('gone')
+      expect(platform.outbound).toHaveBeenCalledTimes(1)
+    } finally { await source.close() }
+  })
+
+  it('refreshes group labels through the registered source instance', async () => {
+    const { calls } = mockPlatform([])
+    const source = start(new Map(), async () => {})
+    try {
+      await waitUntil(() => calls.some(url => url.searchParams.get('cursor') === next))
+      const context = vi.fn<SourceHost['context']>(() => source.context)
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(Response.json({ groups: [{ chat_id: group, name: 'Team' }] })))
+      expect(await source.kind.refreshLabels!({ context } as unknown as SourceHost)).toEqual({ [group]: 'Team' })
+      expect(context.mock.calls[0]![0]).toBe(source.kind)
     } finally { await source.close() }
   })
 

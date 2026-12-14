@@ -49,9 +49,9 @@ function allowsMeerkatReply(config: WeComConfig, address: Record<string, string>
     platform.baseUrl === address.platformUrl && listensToChat(config, address.chatId ?? '')
 }
 
-function sourceQuote(message: OutboundMessage): WeComQuote {
+function sourceQuote(message: OutboundMessage): WeComQuote | undefined {
   const { localId, senderId, sendTime: sourceTime } = message.channel.address
-  if (!localId || !/^[1-9]\d*$/.test(localId)) throw new Error('Cannot locate the original Meerkat message for this quote')
+  if (!localId || !/^[1-9]\d*$/.test(localId)) return
   return { localId, ...senderId ? { senderId } : {}, ...sourceTime ? { sendTime: Number(sourceTime) } : {} }
 }
 
@@ -234,8 +234,8 @@ const fields: FieldSpec[] = [
 
 const createKind = (getContext: () => SourceContext | undefined): SourceKind<WeComConfig> => ({
   kind: SOURCE, title: { zh: '企业微信', en: 'WeCom' },
-  refreshLabels: async (host, signal) => {
-    const context = sourceContext(host, wecomKind)
+  async refreshLabels(host, signal) {
+    const context = sourceContext(host, this)
     const platform = meerkatConfigFromEnv()
     if (!platform) throw new Error(missingPlatformConfig)
     const labels = await listMeerkatRooms(platform, signal)
@@ -268,8 +268,9 @@ const createKind = (getContext: () => SourceContext | undefined): SourceKind<WeC
       if (!context || !config) throw new Error('WeCom Source unavailable for delivery')
       if (!platform) throw new Error(missingPlatformConfig)
       if (!allowsMeerkatReply(config, address, platform) || !address.chatId) return 'gone'
-      return sendMeerkatText(platform, context.state, message.id, address.chatId, message.text,
-        message.kind === 'notice' ? undefined : () => sourceQuote(message))
+      const quote = message.kind === 'notice' ? undefined : sourceQuote(message)
+      if (message.kind !== 'notice' && !quote) return 'gone'
+      return sendMeerkatText(platform, context.state, message.id, address.chatId, message.text, quote)
     },
     link: address => ({ url: '', label: { zh: `企业微信 ${address.chatId ?? ''}`, en: `WeCom ${address.chatId ?? ''}` } }),
   },

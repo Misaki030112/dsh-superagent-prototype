@@ -269,13 +269,13 @@ function canonicalRoom(userId: string | undefined, chatId: string): string {
 
 /** Record the attempt before dispatch. An uncertain POST is reconciled exclusively via the platform's ledger. */
 export async function sendMeerkatText(config: MeerkatConfig, state: SourceContext['state'], outboundId: string,
-  chatId: string, text: string, resolveQuote?: () => WeComQuote): Promise<'sent' | 'gone'> {
+  chatId: string, text: string, requestedQuote?: WeComQuote): Promise<'sent' | 'gone'> {
   const idempotencyKey = `dsh-${key('wecom-text', config.accountId, chatId, outboundId)}`
   const checkpoint = wecomState.sendAttempt(key(config.baseUrl, idempotencyKey))
   let previous = state.get(checkpoint)
   if (previous?.result) return previous.result
   // Reconcile the original send intent on retries.
-  const quote = previous ? previous.quote : resolveQuote?.()
+  const quote = previous ? previous.quote : requestedQuote
   const intent = quote ? { quote } : {}
   const params = new URLSearchParams()
   let response: unknown

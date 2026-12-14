@@ -64,7 +64,10 @@ export function start(state: Map<string, unknown>, receive: (trigger: Trigger) =
   const config = wecomKind.schema.parse({ directMessages: true, rooms: [{ roomId: group }], ...options })
   const context = { ready: Promise.resolve(), config: () => config, configured: () => true, receive,
     threads: { describe: vi.fn() }, atomic: (work: () => unknown) => work(), report: vi.fn(),
-    state: { get: (key: string) => state.get(key), set: (key: string, value: unknown) => state.set(key, value), keys: () => [] } }
+    state: { get: (key: string) => state.get(key), set: (key: string, value: unknown) => {
+      if (value === undefined) state.delete(key)
+      else state.set(key, structuredClone(value))
+    }, keys: () => [] } }
   let registered!: typeof wecomKind
   apply({ orchestrator: { context: () => context, sources: { register(kind: typeof wecomKind) { registered = kind } } }, webServer: { register: vi.fn() },
     effect: (open: () => (() => void | Promise<void>) | undefined) => { const close = open(); if (close) effects.push(close) },
