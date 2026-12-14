@@ -24,13 +24,37 @@ const conversation = [
 
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs() })
 
-describe('R2 企业微信群接收与新工单准入', () => {
-  it('允许接收范围内所有成员提交群消息评估，私聊按发送者名单授权', () => {
+describe('企业微信接收与新工单准入', () => {
+  it('开启回复后仍由原生规则控制群聊准入', () => {
     vi.stubEnv('WECOM_PLATFORM_ACCOUNT_ID', account)
-    const config = { rooms: [{ roomId: group }], allGroups: false, assessGroupMessages: true }
+    const config = wecomKind.schema.parse({ rooms: [{ roomId: group }], allowReplies: true })
+    expect(config.allowReplies).toBe(true)
+    expect(wecomKind.scope!({ meta: { accountId: account, roomId: group } }, config))
+      .toEqual({ listened: true, observed: true, row: group })
+  })
+
+  it.each([
+    { mentionsOnly: true, expected: [['3', 'mention'], ['4', 'direct']] },
+    { mentionsOnly: false, expected: [['1', undefined], ['2', undefined], ['3', 'mention'], ['4', 'direct']] },
+  ])('以企微成员 ID 识别真实 @，私聊独立接收 (mentionsOnly=$mentionsOnly)', async ({ mentionsOnly, expected }) => {
+    const self = '123'
+    const platform = mockPlatform([event(1, group), event(2, group), event(3, group), event(4, 'S:123_200')],
+      new Map([[2, [account]], [3, [self]]]))
+    vi.stubEnv('WECOM_PLATFORM_USER_ID', self)
+    platform.messages.get('1')!.text.content = fixCopy
+    const received: Trigger[] = []
+    const source = start(new Map(), async trigger => { received.push(trigger) }, { mentionsOnly })
+    try {
+      await waitUntil(() => platform.calls.some(url => url.searchParams.get('cursor') === next))
+      expect(received.map(trigger => [trigger.meta.localId, trigger.addressed])).toEqual(expected)
+    } finally { await source.close() }
+  })
+
+  it('按上游名单和准入表分别控制关注群、其他群和私聊', () => {
+    vi.stubEnv('WECOM_PLATFORM_ACCOUNT_ID', account)
+    const config = { rooms: [{ roomId: group }], allGroups: true }
     const settings = SettingsSchema.parse({ sources: { wecom: { enabled: true, config } },
-      policy: { sources: { wecom: { allowed: [{ id: member }], admission: {
-        [group]: { listedUnaddressed: 'ignore' }, direct: { unlistedAddressed: 'explicit' } } } } }, eval: { mode: 'auto' } })
+      policy: { sources: { wecom: { allowed: [{ id: member }] } } }, eval: { mode: 'auto' } })
     const registry = new SourceRegistry(() => settings)
     registry.register(wecomKind)
     const thread: Thread = { key: 'wecom:' + group, ref: { source: 'wecom', id: group }, createdAt: time,
@@ -42,35 +66,41 @@ describe('R2 企业微信群接收与新工单准入', () => {
     })
     const current = () => settingsPolicy(settings, registry)
     const gate = (message: Trigger) => current().gate(message, thread, [])
-    for (const from of [member, colleague]) {
-      for (const addressed of ['mention', undefined] as const) expect(gate(trigger(from, group, addressed)))
-        .toMatchObject({ admissible: true, strength: 'inferred', basis: { via: 'group', row: group } })
-    }
+    expect(gate(trigger(member, group, 'mention'))).toMatchObject({ admissible: true, strength: 'explicit', basis: { via: 'addressed' } })
+    expect(gate(trigger(member, group))).toMatchObject({ admissible: true, strength: 'inferred', basis: { via: 'admission' } })
+    expect(gate(trigger(colleague, group, 'mention'))).toMatchObject({ admissible: false })
+    expect(gate(trigger(colleague, group))).toMatchObject({ admissible: false })
     expect(gate(trigger(colleague, colleague, 'direct'))).toMatchObject({ admissible: false, reason: 'not_a_member' })
     expect(gate(trigger(member, member, 'direct'))).toMatchObject({ admissible: true, strength: 'explicit', basis: { via: 'addressed' } })
-    expect(gate(trigger(member, otherGroup, 'mention'))).toMatchObject({ admissible: false, reason: 'room_not_allowed' })
+    settings.policy.sources.wecom!.admission = {
+      [group]: { listedUnaddressed: 'ignore', unlistedUnaddressed: 'inferred' },
+      otherGroups: { unlistedAddressed: 'explicit' },
+      direct: { unlistedAddressed: 'inferred' },
+    }
+    expect(gate(trigger(member, group))).toMatchObject({ admissible: false })
+    expect(gate(trigger(colleague, group, 'mention'))).toMatchObject({ admissible: false })
+    expect(gate(trigger(colleague, otherGroup, 'mention'))).toMatchObject({ admissible: true, strength: 'explicit', basis: { row: 'otherGroups' } })
+    expect(gate(trigger(colleague, colleague, 'direct'))).toMatchObject({ admissible: true, strength: 'inferred', basis: { row: 'direct' } })
     const input = trigger(colleague, group)
     expect(gate({ ...input, human: false })).toMatchObject({ admissible: false })
-    expect(gate({ ...input, meta: { ...input.meta, accountId: 'another' } })).toMatchObject({ admissible: false })
+    expect(registry.scope({ source: 'wecom', meta: { ...input.meta, accountId: 'another' } })).toMatchObject({ listened: false })
     const result = gate(input)
-    if (!result.admissible) throw new Error('Expected group assessment')
-    const mandate = { strength: result.strength, actor: input.actor, basis: result.basis, scope: group, policyVersion: current().version }
-    expect(current().admitsInferred([], mandate.basis)).toBe(true)
+    expect(result).toMatchObject({ admissible: true, strength: 'inferred', basis: { via: 'admission', row: group, cell: 'unlistedUnaddressed' } })
+    if (!result.admissible) throw new Error('Expected an inferred candidate')
+    const mandate = { strength: result.strength, actor: input.actor, basis: { ...result.basis, rules: ['copy'] }, scope: group, policyVersion: current().version }
+    expect(current().admitsInferred([])).toBe(false)
+    expect(current().admitsInferred(['copy'])).toBe(true)
     expect(current().revalidate(mandate)).toBe(true)
     settings.eval.mode = 'observe'
     expect(gate(input)).toMatchObject({ admissible: true, strength: 'inferred', basis: { observation: { mode: 'observe' } } })
-    expect(current().admitsInferred([], mandate.basis)).toBe(false)
+    expect(current().admitsInferred(['copy'])).toBe(false)
     settings.eval.mode = 'off'
     expect(gate(input)).toMatchObject({ admissible: false })
     expect(current().revalidate(mandate)).toBe(false)
     settings.eval.mode = 'auto'
+    settings.sources.wecom!.config.allGroups = false
     settings.sources.wecom!.config.rooms = []
-    expect(current().admitsInferred([], mandate.basis)).toBe(false)
-    expect(current().revalidate(mandate)).toBe(false)
-    expect(current().version).not.toEqual(mandate.policyVersion)
-    settings.sources.wecom!.config.allGroups = true
-    expect(gate(input)).toMatchObject({ admissible: true, basis: { via: 'group', row: 'otherGroups' } })
-    settings.sources.wecom!.config.assessGroupMessages = false
+    expect(registry.scope(input)).toMatchObject({ listened: false })
     expect(current().revalidate(mandate)).toBe(false)
   })
   it.each([

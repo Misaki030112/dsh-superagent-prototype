@@ -1,129 +1,112 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Engine, MemoryRepositories, type OutboundMessage, type Trigger } from '../src/core/index.ts'
-import { SettingsSchema, settingsPolicy } from '../src/policy.ts'
+import { assessmentOutcome, SettingsSchema, settingsPolicy } from '../src/policy.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
 import { wecomKind } from '../src/sources/wecom.ts'
-import { account, group, time } from './fixtures/meerkat.ts'
+import { waitUntil } from './fixtures/async.ts'
+import { account, event, group, mockPlatform, next, start } from './fixtures/meerkat.ts'
+
+afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs() })
+
+const member = '200'
+const accept = { kind: 'accept' as const, title: '查 Node 版本', scope: '查项目支持的 Node 版本',
+  reason: '需要查仓库', acknowledgement: '我来查最低版本。' }
 
 function setup(mode: 'auto' | 'observe' | 'off') {
-  vi.stubEnv('WECOM_PLATFORM_ACCOUNT_ID', account)
-  const settings = SettingsSchema.parse({ eval: { mode }, policy: { rules: [], sources: { wecom: { allowed: [{ id: 'maintainer' }] } } },
-    sources: { wecom: { enabled: true, config: { assessGroupMessages: true, allGroups: true } } } })
+  const config = { rooms: [{ roomId: group }], allowReplies: true }
+  const settings = SettingsSchema.parse({ eval: { mode }, policy: { sources: { wecom: { allowed: [{ id: member }] } } },
+    sources: { wecom: { enabled: true, config } } })
   const registry = new SourceRegistry(() => settings)
   registry.register(wecomKind)
-  const repo = new MemoryRepositories(), send = vi.fn(), start = vi.fn()
-  const outbox = new Map<string, OutboundMessage>()
+  const repo = new MemoryRepositories(), outbox = new Map<string, OutboundMessage>()
   const engine = new Engine({ repo, scope: registry, policy: () => settingsPolicy(settings, registry),
-    assessor: { request: vi.fn() }, executor: { start, stop: vi.fn(), deliver: vi.fn() },
-    outbox: { send(message) { if (!outbox.has(message.id)) { outbox.set(message.id, message); send(message) } },
+    assessor: { request: vi.fn() }, executor: { start: vi.fn(), stop: vi.fn(), deliver: vi.fn() },
+    outbox: { send(message) { if (!outbox.has(message.id)) outbox.set(message.id, message) },
       status: id => outbox.has(id) ? 'pending' : undefined, withdraw: vi.fn() } })
-  let sequence = 0
-  const receive = (id: string, text: string, room = group, senderId = '204') => {
-    const localId = String(++sequence)
-    const sendTime = new Date(Date.parse(time) + sequence * 1000).toISOString()
-    const trigger: Trigger = { id, source: 'wecom', human: true, at: sendTime, text, actor: { source: 'wecom', id: senderId },
-      channel: { source: 'wecom', thread: room, address: { transport: 'meerkat', platformUrl: 'https://meerkat.example',
-        accountId: account, roomId: room, chatId: room, messageId: 'event-' + id, localId, senderId, sendTime } }, threads: [{ source: 'wecom', id: room }],
-      meta: { chatId: room, roomId: room, accountId: account, direct: false } }
-    engine.receive(trigger)
-  }
-  const accept = (id: string) => engine.decide(id, { kind: 'accept', title: '查项目的 Node 版本', name: 'node-versions',
-    scope: '查项目的 Node 版本', reason: '需要查仓库', acknowledgement: '我去查项目支持的 Node 版本。' })
-  return { repo, engine, receive, accept, send, start }
+  return { repo, engine, registry, outbox, config, settings }
 }
-afterEach(() => vi.unstubAllEnvs())
 
-describe('WeCom group routing', () => {
-  it('keeps a ticket stopped by a person closed when another group member follows up', () => {
-    const { repo, engine, receive, accept } = setup('auto')
-    receive('one', '这个项目最低支持哪个 Node 版本？')
-    engine.evaluateDue()
-    const ticketId = accept('one').ticketId!
-    engine.stopTicket(ticketId)
-    receive('two', '刚才说的 Node 版本，在 Windows 上也适用吗？', group, '308')
-    engine.evaluateDue()
-    expect(() => engine.attach(ticketId, 'two')).toThrow('A person stopped')
-    expect(repo.tickets.get(ticketId)?.ended?.outcome).toBe('stopped')
+describe('WeCom on the standard ticket lifecycle', () => {
+  it.each([group, 'S:100_200'])('replies to the original message in %s through acknowledgement and main-session result', async chatId => {
+    const platform = mockPlatform([event(41, chatId)], new Map([[41, [account]]]))
+    const { engine, repo, registry, outbox, config } = setup('off')
+    const received: Trigger[] = []
+    const source = start(new Map(), async trigger => { engine.receive(trigger); received.push(trigger) }, config)
+    try {
+      await waitUntil(() => platform.calls.some(url => url.searchParams.get('cursor') === next))
+      const trigger = received[0]!
+      engine.evaluateDue()
+      expect(engine.candidate(trigger.id)?.strength).toBe('explicit')
+      const ticketId = engine.decide(trigger.id, accept).ticketId!
+      expect(repo.tickets.get(ticketId)?.mandate.basis).toMatchObject({ via: 'addressed', addressed: chatId === group ? 'mention' : 'direct' })
+      expect(() => engine.reply({ purpose: 'result', ticketId, text: '尚未验证' })).toThrow('not ready')
+      engine.report(ticketId, { state: 'ready', summary: 'Internal details' })
+      expect([...outbox.values()].map(m => m.text)).toEqual([accept.acknowledgement])
+      const result = { purpose: 'result' as const, ticketId, text: '最低支持 Node 22.19.0。' }
+      expect(engine.reply(result).reused).toBe(false)
+      expect(engine.reply(result).reused).toBe(true)
+      expect([...outbox.values()].map(m => m.kind)).toEqual(['acknowledgement', 'reply'])
+      for (const outbound of outbox.values()) {
+        expect(registry.channelAllowed(outbound.channel)).toBe(true)
+        platform.outbound.mockResolvedValueOnce(Response.json({ operation_id: outbound.id, kind: 'quote', state: 'delivered', errcode: 0 }))
+        expect(await source.send(outbound)).toBe('sent')
+      }
+      const posts = platform.outbound.mock.calls.map(([request]) => request)
+      expect(await Promise.all(posts.map(request => request.json()))).toEqual([accept.acknowledgement, result.text].map(content => ({
+        ...(chatId === group ? { chatid: chatId } : { touser: chatId }), msgtype: 'text', text: { content },
+        platform: { quote: { message_id: '41' } },
+      })))
+    } finally { await source.close() }
   })
 
-  it('judges each message before choosing a worker, including a different topic in a busy group', () => {
-    const { repo, engine, receive, accept, send } = setup('auto')
-    receive('one', '这个项目最低支持哪个 Node 版本？')
-    receive('two', '我在楼下吃饭。')
-    engine.evaluateDue()
-    const ticket = accept('one').ticketId!
-    expect(engine.candidate('two')).toBeUndefined()
-    engine.evaluateDue()
-    expect(engine.candidate('two')?.triggers.map(t => t.id)).toEqual(['two'])
-    engine.decide('two', { kind: 'ignore', reason: '午餐闲聊' })
-    expect(repo.tickets.get(ticket)!.inputs).toEqual([])
-    expect(send).toHaveBeenCalledTimes(1)
-    expect(() => engine.reply({ purpose: 'answer', triggerId: 'two', text: '好' })).toThrow()
-    receive('three', '刚才说的 Node 版本，在 Windows 上也适用吗？')
-    receive('four', '这个仓库的测试命令是哪条？', 'R:other')
-    engine.evaluateDue()
-    expect(() => engine.attach(ticket, 'four')).toThrow('originating group')
-    expect(engine.attach(ticket, 'three').inputs).toEqual([expect.objectContaining({ triggerId: 'three' })])
-    expect(engine.handback(ticket, 'three', 'Separate task')).toBe(true)
-    engine.evaluateDue()
-    expect(() => engine.attach(ticket, 'three')).toThrow('handed')
-    expect(accept('three').ticketId).not.toBe(ticket)
-    expect(repo.tickets.list().length).toBe(2)
-  })
-  it('records would-accept in observe and ignores in off, without starting work or replying', () => {
-    for (const mode of ['observe', 'off'] as const) {
-      const { repo, engine, receive, accept, send, start } = setup(mode)
-      receive('question', '这个项目最低支持哪个 Node 版本？')
+  it('batches pending messages and delivers subsequent messages to a subscribed ticket', async () => {
+    const platform = mockPlatform([event(1, group), event(2, group), event(3, group)], new Map([[1, [account]]]))
+    platform.messages.get('3')!.from = '308'
+    const { engine, repo, config } = setup('off')
+    const received: Trigger[] = []
+    const source = start(new Map(), async trigger => { received.push(trigger) }, config)
+    try {
+      await waitUntil(() => received.length === 3)
+      const [first, second, third] = received
+      engine.receive(first!)
+      engine.receive(second!)
       engine.evaluateDue()
-      if (mode === 'observe') expect(accept('question')).toMatchObject({ kind: 'ignore', audit: { would_accept: true } })
-      expect(repo.decisions.byThread('wecom:' + group)).toEqual([expect.objectContaining({ kind: 'ignore' })])
-      expect(start).not.toHaveBeenCalled()
-      expect(send).not.toHaveBeenCalled()
-    }
-  })
-  it('queues the public answer on ready without a master turn and reuses that result on retries', () => {
-    const { repo, engine, receive, accept, send } = setup('auto')
-    receive('question', '这个项目最低支持哪个 Node 版本？')
-    engine.evaluateDue()
-    const ticketId = accept('question').ticketId!
-    const internal = 'trace-id: internal-only'
-    const report = { state: 'ready' as const, summary: internal, answers: 'question' }
-    expect(() => engine.report(ticketId, report)).toThrow('group_reply')
-    expect(repo.tickets.get(ticketId)?.ended).toBeUndefined()
-    expect(() => engine.report(ticketId, { ...report, state: 'progress', groupReply: internal })).toThrow('ready')
-    const text = '最低支持 Node 22.19.0。'
-    const ticket = engine.report(ticketId, { ...report, groupReply: text })
-    expect(ticket.ended?.outcome).toBe('completed')
-    expect(send.mock.calls.map(([message]) => message.text)).toEqual(['我去查项目支持的 Node 版本。', text])
-    expect(send.mock.lastCall?.[0].channel).toEqual(repo.triggers.get('question')!.channel)
-    for (const request of [{ purpose: 'answer' as const, triggerId: 'question' }, { purpose: 'result' as const, ticketId }]) {
-      expect(engine.reply({ ...request, text: '另一个主会话写的结论' })).toEqual({ id: ticket.groupResultId, status: 'pending', reused: true })
-    }
-    expect(send).toHaveBeenCalledTimes(2)
-    receive('second', '那最新 LTS 也可以吗？', group, '308')
-    engine.evaluateDue()
-    engine.attach(ticketId, 'second')
-    const next = engine.report(ticketId, { state: 'ready', summary: internal, answers: 'second', groupReply: '支持最新的 LTS。' })
-    expect(next.groupResultId).not.toBe(ticket.groupResultId)
-    expect(send).toHaveBeenCalledTimes(3)
-    expect(send.mock.lastCall?.[0].channel).toEqual(repo.triggers.get('second')!.channel)
-  })
-  it('keeps the origin route when a follow-up lacks a usable address in the same audience', () => {
-    for (const change of ['missing', 'account', 'room']) {
-      const { repo, engine, receive, accept, send } = setup('auto')
-      receive('question', '这个项目最低支持哪个 Node 版本？')
+      expect(engine.candidate(first!.id)?.triggers.map(t => t.id)).toEqual([first!.id, second!.id])
+      const ticketId = engine.decide(first!.id, accept).ticketId!
+      engine.receive(third!)
       engine.evaluateDue()
-      const ticketId = accept('question').ticketId!
-      receive('second', '最新 LTS 呢？')
+      expect(repo.triggers.disposition(third!.id)?.fanout).toEqual([ticketId])
+      expect(engine.candidate(third!.id)).toBeUndefined()
+      expect(repo.tickets.get(ticketId)?.inputs).toMatchObject([{ kind: 'trigger', triggerId: third!.id }])
+    } finally { await source.close() }
+  })
+
+  it.each(['auto', 'observe', 'off'] as const)('keeps unmentioned work subject to the standard rules in %s mode', async mode => {
+    const platform = mockPlatform([event(1, group)])
+    const { engine, repo, outbox, config, settings } = setup(mode)
+    platform.messages.get('1')!.text.content = '请把设置页的「帐户名」改为「账户名」。'
+    const received: Trigger[] = []
+    const source = start(new Map(), async trigger => { engine.receive(trigger); received.push(trigger) }, config)
+    try {
+      await waitUntil(() => platform.calls.some(url => url.searchParams.get('cursor') === next))
+      const id = received[0]!.id
       engine.evaluateDue()
-      engine.attach(ticketId, 'second')
-      const question = repo.triggers.get('second')!
-      if (change === 'missing') delete question.channel
-      if (change === 'account') question.channel!.address.accountId = 'another-account'
-      if (change === 'room') question.channel!.address.chatId = 'R:another-room'
-      repo.triggers.save(question)
-      engine.report(ticketId, { state: 'ready', summary: 'Reviewed', answers: 'second', groupReply: '支持最新的 LTS。' })
-      expect(send.mock.lastCall?.[0].channel).toEqual(repo.triggers.get('question')!.channel)
-    }
+      if (mode === 'off') expect(engine.candidate(id)).toBeUndefined()
+      else {
+        expect(engine.candidate(id)?.strength).toBe('inferred')
+        expect(() => engine.decide(id, accept)).toThrow('assess proactive candidates')
+        const assessment = assessmentOutcome({
+          decision: 'accept', title: '修正文案', scope: '设置页错字', reason: '指定替换词', acknowledgement: '我来修正错字。',
+          intent_evidence: received[0]!.text, rule_assessments: settings.policy.rules.map(rule =>
+            ({ rule_id: rule.id, matched: rule.id === 'copy', reason: '仅改文字' })),
+          direction: { implementation_requested: true, target_basis: 'specified', requires_design_decision: false, evidence: '指定替换词' },
+        }, settings, 'inferred')
+        const decision = engine.decide(id, assessment)
+        if (mode === 'observe') expect(decision).toMatchObject({ kind: 'ignore', audit: { would_accept: true } })
+        else expect(repo.tickets.get(decision.ticketId!)?.mandate).toMatchObject({ strength: 'inferred', basis: { via: 'admission', rules: ['copy'] } })
+      }
+      expect(repo.tickets.list()).toHaveLength(mode === 'auto' ? 1 : 0)
+      expect(outbox.size).toBe(mode === 'auto' ? 1 : 0)
+    } finally { await source.close() }
   })
 })

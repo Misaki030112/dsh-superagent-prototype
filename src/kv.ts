@@ -55,12 +55,4 @@ export const KV = {
   feishu: { chats: record<Record<string, boolean>>('feishu-chats'), history: family<string, [chat: string]>('feishu-history:'),
     topics: family<Record<string, string>, [chat: string]>('feishu-history-threads:'),
     seen: family<string[], [thread: string]>('thread-seen:'), initialized: family<boolean, [thread: string]>('thread-initialized:') },
-  /** Account feed checkpoints, send receipts and recent messages. */
-  wecom: {
-    feedCursor: family<string, [baseUrl: string, accountId: string]>('wecom-feed-cursor:'),
-    sendAttempt: family<{ operationId?: string; unavailableFor?: string; quote?: WeComQuote; result?: 'sent' | 'gone' }>('wecom-send-attempt:'),
-    feedMessages: family<WeComStoredMessage[], [accountId: string, chatId: string]>('wecom-feed-messages:') },
 }
-
-export interface WeComStoredMessage { id: string; roomId: string; from: string; at: string; text: string; bot?: boolean; msgType?: string }
-export interface WeComQuote { localId: string; senderId?: string; sendTime?: number }

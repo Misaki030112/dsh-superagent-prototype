@@ -88,8 +88,8 @@ export const sourceTrigger = (host: { store: Pick<Store, 'triggers'> }, ticket: 
  * Returns additional system-prompt mandate instructions for a worker beyond the request: for work accepted proactively under
  * rules (`strength === 'inferred'`), restricts authorization to small internal changes within the rule scope; returns `''` for explicit requests.
  */
-export function mandateInstructions(mandate: Pick<Mandate, 'strength'> & Partial<Pick<Mandate, 'basis'>>): string {
-  return mandate.strength === 'inferred' && mandate.basis?.via !== 'group' ? 'This ticket has limited proactive authorization. Independently verify that it is a small change '
+export function mandateInstructions(mandate: Pick<Mandate, 'strength'>): string {
+  return mandate.strength === 'inferred' ? 'This ticket has limited proactive authorization. Independently verify that it is a small change '
     + 'internal to one module within the accepted rule scope. If it requires public-interface or behavior changes, new interaction, product '
     + 'decisions or clarification, stop and report dropped; do not expand scope.' : ''
 }
