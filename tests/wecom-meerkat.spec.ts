@@ -1,54 +1,141 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { OutboundMessage, Trigger } from '../src/core/index.ts'
-import { pollMeerkat, readMeerkatMessage, wecomState, type MeerkatEvent } from '../src/sources/wecom-meerkat.ts'
-import { consumeFeed, wecomKind } from '../src/sources/wecom.ts'
+import { wecomState } from '../src/sources/wecom-meerkat.ts'
 import type { SourceContext, SourceHost } from '../src/sources/host.ts'
-import { account, endpoint, event, group, head, message, mockPlatform, next, start, time } from './fixtures/meerkat.ts'
+import { account, event, group, message, mockPlatform, start, time } from './fixtures/meerkat.ts'
 import { deferred, waitUntil } from './fixtures/async.ts'
 
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs() })
 
+describe('WeCom image attachments', () => {
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64')
+  const slot = { filename: 'screen.png', key: 'SECRET', url: 'https://other.example/test' }
+  const dm = { ...message(event(12, '200'), ''), msgtype: 'image', image: { media: [slot] } }
+  function setup() {
+    mockPlatform([])
+    const refs = { imageLimits: { maxImagesPerMessage: 5, maxImageBytes: 1024, maxMessageImageBytes: 2048 },
+      saveImage: vi.fn(async ({ name, data, mediaType }) => ({ attachmentId: name, bytes: data.length, mediaType })),
+      imageHostPath: (ref: { attachmentId: string }) => '/attachments/' + ref.attachmentId }
+    const resolveModelInfo = vi.fn().mockResolvedValue({ inputModalities: ['image'] })
+    const agent = { ctx: { get: (name: string) => name === 'llm' ? { resolveModelInfo } : refs },
+      session: { requestHeader: () => ({ config: { provider: 'test', model: 'vision' } }) } } as unknown as Agent
+    const get = vi.fn(async (_url: URL, _init: RequestInit) => new Response(png))
+    vi.stubGlobal('fetch', get)
+    const received: Trigger[] = [], state = new Map<string, unknown>()
+    const open = () => start(state, async t => { received.push(t) }, { mentionsOnly: true }, refs)
+    return { get, refs, resolveModelInfo, agent, received, state, open }
+  }
+
+  it('binds each image to its source, provides worker paths and refuses cross-chat, unsupported and recalled reads', async () => {
+    const { get, refs, resolveModelInfo, agent, received, state, open } = setup()
+    const first = open(), post = { ...message(event(32, group), '', [account]), msgtype: 'image_text',
+      platform: { body: { text: '请比较截图', media: [slot, slot] } } }
+    try {
+      expect(await first.post(post)).toBe(204)
+      expect(await first.post(post)).toBe(204)
+      expect(first.context.state.keys(wecomState.images)).toHaveLength(1)
+      expect(JSON.stringify([...state.values()])).not.toMatch(/SECRET|other\.example/)
+    } finally { await first.close() }
+    const source = open()
+    try {
+      await waitUntil(() => received.length === 1)
+      const t = received[0]!, reader = source.kind.threadContext!
+      const keys = reader.images!(t.text)
+      expect(keys).toHaveLength(2)
+      expect(t.text).toContain('请比较截图')
+      expect(t.text).toContain('read_image: /attachments/wecom-2.png')
+      expect(refs.saveImage).toHaveBeenCalledWith(expect.objectContaining({ data: png, mediaType: 'image/png' }))
+      expect(get.mock.calls.map(([url]) => url.href)).toEqual([0, 1].map(i =>
+        'https://meerkat.example/v1/accounts/100/messages/32/media/' + i + '?chatid=R%3A8'))
+      expect(get.mock.calls[0]![1]).toMatchObject({ redirect: 'error', headers: { Authorization: 'Bearer test-read-only' } })
+      const read = (trigger = t, key = keys[0]!) => reader.image!(agent, source.context.commands, trigger,
+        { id: post.event_id, text: t.text }, key, '', new AbortController().signal)
+      expect(await read()).toMatchObject({ image: { attachmentId: 'wecom-1.png' } })
+      await expect(read(t, 'forged')).rejects.toThrow('Unknown')
+      await expect(read({ ...t, meta: { ...t.meta, chatId: '201' } })).rejects.toThrow('Unknown')
+      resolveModelInfo.mockResolvedValueOnce({ inputModalities: ['text'] })
+      await expect(read()).rejects.toThrow('does not support image')
+      expect(await source.post({ event_type: 'message.recalled', account_id: account, message: post })).toBe(204)
+      await expect(read()).rejects.toThrow('Unknown')
+    } finally { await source.close() }
+  })
+
+  it('retries missing media after restart and never downloads ignored group pictures', async () => {
+    const { get, received, state, open } = setup()
+    const a = open()
+    try {
+      expect(await a.post({ ...dm, chatid: group, reply_target: { account_id: account, chatid: group } })).toBe(204)
+      expect(a.context.state.keys(wecomState.images)).toEqual([])
+      expect(await a.post(dm)).toBe(204)
+      expect(await a.post(message(event(13, '200'), '请看上面的图'))).toBe(204)
+      expect(received).toHaveLength(0)
+    } finally { await a.close() }
+    get.mockResolvedValueOnce(new Response(null, { status: 404 }))
+    const b = open()
+    try {
+      const name = b.context.state.keys(wecomState.images)[0]!
+      await waitUntil(() => b.context.state.get(name)?.[0]?.attempts === 1)
+      expect(received).toEqual([])
+      state.set(name, b.context.state.get(name)!.map(item => ({ ...item, retryAt: 0 })))
+    } finally { await b.close() }
+    const c = open()
+    try {
+      await waitUntil(() => received.length === 2)
+      expect(received[0]!.text).toContain('read_image: /attachments/wecom-1.png')
+      expect(received[1]!.text).toBe('请看上面的图')
+      expect(c.context.state.keys(wecomState.images)).toEqual([])
+      expect(get).toHaveBeenCalledTimes(2)
+    } finally { await c.close() }
+  })
+
+  it.each([new Response('not an image'), new Response(png, { headers: { 'content-length': '2000' } })])(
+    'does not pass invalid or oversized files to the worker (%#)', async response => {
+      const { get, received, refs, open } = setup()
+      get.mockResolvedValueOnce(response)
+      const first = open()
+      try { await first.post(dm) } finally { await first.close() }
+      const source = open()
+      try {
+        await waitUntil(() => received.length === 1)
+        expect(received[0]!.text).toContain('图片未能读取')
+        expect(refs.saveImage).not.toHaveBeenCalled()
+      } finally { await source.close() }
+    })
+})
+
 describe('Meerkat WeCom Source', () => {
-  it('hydrates exact message identities, routes both DM formats and room mentions, and resumes after downstream acceptance', async () => {
-    const events = [event(1, '200'), event(2, 'S:100_200'), event(3, group), event(4, group),
-      event(5, 'R:99'), event(6, group, 'self'), event(7, group, 'platform_sent')]
-    const { calls, requests } = mockPlatform(events, new Map([[3, ['300']], [4, [account]]]))
-    const state = new Map<string, unknown>(), received: Trigger[] = []
-    const ack = deferred(), receive = async (trigger: Trigger) => { received.push(trigger); await ack.promise }
-    const source = start(state, receive)
+  it('uses the signed body directly and waits for durable receipt before responding', async () => {
+    const platform = mockPlatform([event(1, '200'), event(2, 'S:100_200'), event(3, group), event(4, group),
+      event(5, 'R:99'), event(6, group, 'self'), event(7, group, 'platform_sent')], new Map([[3, ['300']], [4, [account]]]))
+    vi.stubEnv('WECOM_PLATFORM_API_TOKEN', undefined)
+    const ack = deferred(), received: Trigger[] = []
+    const source = start(new Map(), async trigger => { received.push(trigger); await ack.promise })
     try {
+      expect(source.route).toMatchObject({ kind: 'exact', path: '/webhooks/wecom' })
+      const finished = vi.fn()
+      const sent = platform.push(source).then(finished)
       await waitUntil(() => received.length > 0)
-      expect(calls.some(url => url.searchParams.get('cursor') === next)).toBe(false)
-      expect(JSON.stringify([...state.values()])).not.toContain(next)
+      expect(finished).not.toHaveBeenCalled()
       ack.resolve()
-      await waitUntil(() => calls.some(url => url.searchParams.get('cursor') === next))
-      expect(received.map(({ text, addressed }) => [text, addressed])).toEqual([
-        ['text 1', 'direct'], ['text 2', 'direct'], ['text 3', undefined], ['text 4', 'mention'],
-      ])
-      expect(calls.filter(url => url.pathname.endsWith('/events')).map(url => url.searchParams.get('chatid'))).toEqual(['200', 'S:100_200', group, group])
+      await sent
       expect(received.map(trigger => trigger.threads[0]?.id)).toEqual(['200', 'S:100_200', group, group])
+      expect(received.map(trigger => trigger.addressed)).toEqual(['direct', 'direct', undefined, 'mention'])
       expect(received.every(trigger => trigger.channel === undefined)).toBe(true)
-      expect(new Set(received.map(trigger => trigger.id)).size).toBe(4)
-      expect(requests.every(request => request.method === 'GET' && request.headers.get('Authorization') === 'Bearer test-read-only')).toBe(true)
+      expect(platform.calls).toHaveLength(0)
     } finally { ack.resolve(); await source.close() }
-    const before = calls.length, resumed = start(state, receive)
-    try {
-      await waitUntil(() => calls.length > before)
-      expect(calls[before]?.searchParams.get('cursor')).toBe(next)
-      expect(calls[before]?.searchParams.has('start')).toBe(false)
-    } finally { await resumed.close() }
   })
 
   it('retains displayable attachment evidence and recognizes a group mention without text', async () => {
     const file = { ...event(1, group), msgtype: 'file' }, mention = event(2, group)
-    const { messages, calls } = mockPlatform([file, mention])
+    const { messages, push } = mockPlatform([file, mention])
     messages.set(file.local_id, Object.assign(message(file, ''), {
       file: { media: [{ filename: '报价.pdf', aes_key_ref: 'sensitive-slot' }] },
     }))
     messages.set(mention.local_id, message(mention, '', [account]))
     const received: Trigger[] = [], source = start(new Map(), async trigger => { received.push(trigger) })
     try {
-      await waitUntil(() => calls.some(url => url.searchParams.get('cursor') === next))
+      await push(source)
       expect(received).toMatchObject([
         { text: '[文件] 报价.pdf', meta: { msgType: 'file', messageId: file.event_id, localId: file.local_id } },
         { text: '@100', addressed: 'mention', meta: { msgType: 'text', messageId: mention.event_id, localId: mention.local_id } },
@@ -58,13 +145,13 @@ describe('Meerkat WeCom Source', () => {
   })
 
   it('observes unlisted rooms when all groups are enabled and respects disabled DMs', async () => {
-    const { calls } = mockPlatform([event(1, 'R:99'), event(2, '200')])
+    const { calls, push } = mockPlatform([event(1, 'R:99'), event(2, '200')])
     const received: Trigger[] = []
     const source = start(new Map(), async trigger => { received.push(trigger) }, { allGroups: true, directMessages: false })
     try {
-      await waitUntil(() => calls.some(url => url.searchParams.get('cursor') === next))
+      await push(source)
       expect(received.map(trigger => trigger.threads[0]?.id)).toEqual(['R:99'])
-      expect(calls.filter(url => url.pathname.endsWith('/events')).map(url => url.searchParams.get('chatid'))).toEqual(['R:99'])
+      expect(calls).toHaveLength(0)
     } finally { await source.close() }
   })
 
@@ -72,49 +159,37 @@ describe('Meerkat WeCom Source', () => {
     const notices = ['group_invite', 'group_quit', 'group_remove', 'group_rename', 'group_event', 'recall_notice', 'top']
       .map((msgtype, i) => ({ ...event(i + 1, group), msgtype }))
     const staleIndex = event(10, group), announcement = { ...event(11, group), msgtype: 'announcement' }
-    const { calls, messages } = mockPlatform([...notices, staleIndex, announcement])
+    const { calls, messages, push } = mockPlatform([...notices, staleIndex, announcement])
     messages.set(staleIndex.local_id, { ...message(staleIndex, ''), msgtype: 'group_invite' })
     const received: Trigger[] = [], source = start(new Map(), async trigger => { received.push(trigger) })
     try {
-      await waitUntil(() => calls.some(url => url.searchParams.get('cursor') === next))
-      expect(calls.filter(url => url.pathname.endsWith('/events')).map(url => url.searchParams.get('around')))
-        .toEqual([staleIndex.local_id, announcement.local_id])
+      await push(source)
+      expect(calls).toHaveLength(0)
       expect(received).toHaveLength(1)
       expect(received[0]).toMatchObject({ human: true, meta: { msgType: 'announcement', localId: announcement.local_id } })
     } finally { await source.close() }
   })
 
-  it('replays a failed intake with the same trigger ID after restart', async () => {
-    const { calls } = mockPlatform([event(1, '200')])
-    const state = new Map<string, unknown>(), attempts: string[] = []
-    const first = start(state, async trigger => { attempts.push(trigger.id); throw new Error('intake unavailable') })
+  it('asks for redelivery after failed intake and deduplicates across restarts', async () => {
+    const platform = mockPlatform([event(1, '200')])
+    const state = new Map<string, unknown>(), row = platform.messages.get('1')!
+    const receive = vi.fn().mockRejectedValueOnce(new Error('write failed')).mockResolvedValue(undefined)
+    const first = start(state, receive)
     try {
-      await waitUntil(() => attempts.length > 0)
-      expect(JSON.stringify([...state.values()])).not.toContain(next)
+      expect(await first.post(row)).toBe(503)
+      expect(state.size).toBe(0)
+      expect(await first.post(row)).toBe(204)
     } finally { await first.close() }
-    const second = start(state, async trigger => { attempts.push(trigger.id) })
+    const second = start(state, receive)
     try {
-      await waitUntil(() => calls.some(url => url.searchParams.get('cursor') === next))
-      expect(attempts).toEqual([attempts[0], attempts[0]])
-      expect(calls.filter(url => url.searchParams.has('start'))).toHaveLength(1)
+      expect(await second.post(row)).toBe(204)
+      expect(await second.post({ event_type: 'message', id: row.event_id, account_id: account, room_id: '200',
+        direction: 'inbound', type: 'text', content_text: 'same', sender: '200', local_id: '1', reply_target: row.reply_target })).toBe(204)
+      expect(receive).toHaveBeenCalledTimes(2)
+      expect(receive.mock.calls[0]![0].id).toBe(receive.mock.calls[1]![0].id)
     } finally { await second.close() }
   })
 
-  it.each([[409, 'policy_version_changed'], [410, 'feed_reset']] as const)('preserves a rejected cursor on HTTP %i', async (status, code) => {
-    const fetch = vi.fn(async () => Response.json({ code, head_cursor: 'replacement' }, { status }))
-    vi.stubGlobal('fetch', fetch)
-    const saveCursor = vi.fn(), receive = vi.fn()
-    const read = pollMeerkat({ baseUrl: endpoint, accountId: account, token: 'test-read-only' }, {
-      cursor: head, pageSize: 20, acceptsChat: () => true, receive, saveCursor,
-    }, new AbortController().signal)
-    await expect(read).rejects.toThrow(code)
-    expect(fetch).toHaveBeenCalledTimes(1)
-    expect(saveCursor).not.toHaveBeenCalled()
-    expect(receive).not.toHaveBeenCalled()
-  })
-})
-
-describe('Meerkat reply delivery', () => {
   function reply(trigger: Trigger, id: string): OutboundMessage {
     expect(trigger.channel).toBeDefined()
     return { id, channel: trigger.channel!, text: '已收到', kind: 'reply' }
@@ -136,7 +211,7 @@ describe('Meerkat reply delivery', () => {
     const received: Trigger[] = [], source = start(new Map(), async trigger => { received.push(trigger) }, { allowReplies: true })
     platform.outbound.mockImplementation(async () => Response.json({ state: 'delivered', kind: 'quote', operation_id: 'op-01', errcode: 0 }))
     try {
-      await waitUntil(() => received.length === ids.length)
+      await platform.push(source)
       expect(platform.outbound).not.toHaveBeenCalled()
       const replies = received.map((trigger, i) => reply(trigger, `out-${i}`))
       for (const message of replies) expect(await source.send(message)).toBe('sent')
@@ -159,7 +234,7 @@ describe('Meerkat reply delivery', () => {
     const first = start(state, async trigger => { received.push(trigger) }, { allowReplies: true })
     let queued: OutboundMessage
     try {
-      await waitUntil(() => received.length === 1)
+      await platform.push(first)
       queued = reply(received[0]!, 'out-disabled')
     } finally { await first.close() }
     const readonly = start(state, async () => {})
@@ -173,7 +248,7 @@ describe('Meerkat reply delivery', () => {
     const platform = mockPlatform([event(1, group)]), received: Trigger[] = []
     const source = start(new Map(), async trigger => { received.push(trigger) }, { allowReplies: true })
     try {
-      await waitUntil(() => received.length === 1)
+      await platform.push(source)
       const outbound = reply(received[0]!, 'missing-quote')
       delete outbound.channel.address.localId
       expect(await source.send(outbound)).toBe('gone')
@@ -185,7 +260,7 @@ describe('Meerkat reply delivery', () => {
     const platform = mockPlatform([event(1, group)]), received: Trigger[] = []
     const source = start(new Map(), async trigger => { received.push(trigger) }, { allowReplies: true })
     try {
-      await waitUntil(() => received.length === 1)
+      await platform.push(source)
       const outbound = reply(received[0]!, 'rejected')
       platform.outbound.mockResolvedValueOnce(new Response(null, { status }))
       expect(await source.send(outbound)).toBe('gone')
@@ -195,10 +270,10 @@ describe('Meerkat reply delivery', () => {
   })
 
   it('refreshes group labels through the registered source instance', async () => {
-    const { calls } = mockPlatform([])
+    const { push } = mockPlatform([])
     const source = start(new Map(), async () => {})
     try {
-      await waitUntil(() => calls.some(url => url.searchParams.get('cursor') === next))
+      await push(source)
       const context = vi.fn<SourceHost['context']>(() => source.context)
       vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(Response.json({ groups: [{ chat_id: group, name: 'Team' }] })))
       expect(await source.kind.refreshLabels!({ context } as unknown as SourceHost)).toEqual({ [group]: 'Team' })
@@ -210,7 +285,7 @@ describe('Meerkat reply delivery', () => {
     const platform = mockPlatform([event(40, group)]), received: Trigger[] = []
     const source = start(new Map(), async trigger => { received.push(trigger) }, { allowReplies: true })
     try {
-      await waitUntil(() => received.length === 1)
+      await platform.push(source)
       const outbound = reply(received[0]!, 'immediate-quote')
       platform.outbound.mockResolvedValueOnce(Response.json({ operation_id: 'op-01', state: 'delivered', errcode: 0 }))
       platform.outbound.mockResolvedValueOnce(Response.json(operation('delivered', group)))
@@ -226,7 +301,7 @@ describe('Meerkat reply delivery', () => {
     const platform = mockPlatform([event(40, group)]), received: Trigger[] = []
     const source = start(new Map(), async trigger => { received.push(trigger) }, { allowReplies: true })
     try {
-      await waitUntil(() => received.length === 1)
+      await platform.push(source)
       const outbound = reply(received[0]!, 'quoted-answer'), delivered = operation('delivered', group)
       platform.outbound.mockResolvedValueOnce(Response.json({ operation_id: delivered.operation_id, state: 'delivered' }))
       platform.outbound.mockResolvedValueOnce(new Response(null, { status: 404 }))
@@ -250,7 +325,7 @@ describe('Meerkat reply delivery', () => {
     vi.stubEnv('WECOM_PLATFORM_USER_ID', userId)
     const source = start(new Map(), async trigger => { received.push(trigger) }, { allowReplies: true })
     try {
-      await waitUntil(() => received.length === 1)
+      await platform.push(source)
       const outbound = reply(received[0]!, 'dm-answer')
       platform.outbound.mockResolvedValueOnce(Response.json({ operation_id: 'op-01', state: 'submitted' }, { status: 202 }))
       await expect(source.send(outbound)).rejects.toThrow('awaits delivery')
@@ -270,7 +345,7 @@ describe('Meerkat reply delivery', () => {
     }))
     const source = start(new Map(), async trigger => { received.push(trigger) }, { allowReplies: true })
     try {
-      await waitUntil(() => received.length === 1)
+      await platform.push(source)
       platform.outbound.mockResolvedValueOnce(Response.json(operation('delivered', group)))
       expect(await source.send(reply(received[0]!, 'file-answer'))).toBe('sent')
       expect(await platform.outbound.mock.calls[0]![0].json()).toEqual({
@@ -285,7 +360,7 @@ describe('Meerkat reply delivery', () => {
     platform.outbound.mockImplementationOnce(async () => Response.json({ state: pending, operation_id: 'op-01', errcode: 0 }, { status: 202 }))
     let message: OutboundMessage
     try {
-      await waitUntil(() => received.length === 1)
+      await platform.push(first)
       message = reply(received[0]!, 'out-uncertain')
       await expect(first.send(message)).rejects.toThrow()
     } finally { await first.close() }
@@ -303,7 +378,7 @@ describe('Meerkat reply delivery', () => {
     const platform = mockPlatform([event(1, group)]), received: Trigger[] = []
     const source = start(new Map(), async trigger => { received.push(trigger) }, { allowReplies: true })
     try {
-      await waitUntil(() => received.length === 1)
+      await platform.push(source)
       const message = reply(received[0]!, 'out-mismatched-receipt')
       platform.outbound.mockImplementationOnce(async () => Response.json({ state: 'submitted', operation_id: 'op-01', errcode: 0 }, { status: 202 }))
       await expect(source.send(message)).rejects.toThrow()
@@ -321,7 +396,7 @@ describe('Meerkat reply delivery', () => {
     const first = start(state, async trigger => { received.push(trigger) }, { allowReplies: true })
     let pending: OutboundMessage
     try {
-      await waitUntil(() => received.length === 1)
+      await platform.push(first)
       pending = reply(received[0]!, 'out-unconfigured-edge')
       platform.outbound.mockResolvedValueOnce(problem(503, 'service_unavailable', 'internal server error'))
       await expect(first.send(pending)).rejects.toThrow('HTTP 503')
@@ -346,7 +421,7 @@ describe('Meerkat reply delivery', () => {
     const platform = mockPlatform([event(1, group)]), received: Trigger[] = []
     const source = start(new Map(), async trigger => { received.push(trigger) }, { allowReplies: true })
     try {
-      await waitUntil(() => received.length === 1)
+      await platform.push(source)
       const message = reply(received[0]!, 'out-timeout')
       if (failure === 'HTTP 408') platform.outbound.mockImplementationOnce(async () => new Response(null, { status: 408 }))
       else if (failure === 'proxy 503') platform.outbound.mockResolvedValueOnce(new Response('service unavailable', { status: 503 }))
@@ -367,181 +442,90 @@ describe('Meerkat reply delivery', () => {
   })
 })
 
-describe('Meerkat feed', () => {
-  const config = { accountId: account, baseUrl: endpoint, token: 'test-read-only' }
-  const signal = new AbortController().signal
-  const row = (seq: number) => message(event(seq, group), String(seq))
-  const page = (events: MeerkatEvent[]) => Response.json({ events, next_cursor: next })
-  const options = () => ({ cursor: head, pageSize: 500, acceptsChat: () => true, receive: vi.fn(), saveCursor: vi.fn() })
+describe('Meerkat webhook', () => {
+  const row = message(event(1, group), '中文内容', [account])
+  const fragment = { ...row, platform: { ...row.platform, text_stream: true } }
+  const recalled = { event_type: 'message.recalled', account_id: account, message: { ...row, platform: { recalled: true } } }
 
-  it('bounds concurrent reads, deduplicates before reading and delivers in feed order', async () => {
-    const entries = Array.from({ length: 6 }, (_, i) => event(i + 1, group))
-    const release = deferred(), reads: number[] = []
-    const opts = options()
-    vi.stubGlobal('fetch', async (url: URL) => {
-      if (url.pathname.endsWith('/feed')) return page([...entries, entries[0]!])
-      const id = Number(url.searchParams.get('around'))
-      reads.push(id)
-      if (id === 1) await release.promise
-      return Response.json({ events: [row(id)] })
-    })
-    const done = pollMeerkat(config, opts, signal)
-    await waitUntil(() => reads.length >= 4)
-    expect(reads).toEqual([1, 2, 3, 4])
-    expect(opts.receive).not.toHaveBeenCalled()
-    release.resolve()
-    expect(await done).toBe(6)
-    expect(reads).toEqual([1, 2, 3, 4, 5, 6])
-    expect(opts.receive.mock.calls.map(([, message]) => message.text.content)).toEqual(reads.map(String))
-    expect(opts.saveCursor).toHaveBeenCalledWith(next)
-  })
-
-  it('defers missing rows and live fragments before checkpointing, using the current stream flag', async () => {
-    const events = [event(1, group), event(2, group), { ...event(3, group), text_stream: true }]
-    const opts = options(), release = deferred(), defer = vi.fn(async () => release.promise)
-    const fetch = vi.fn().mockResolvedValueOnce(page(events))
-      .mockResolvedValueOnce(new Response(null, { status: 404 }))
-      .mockResolvedValueOnce(Response.json({ events: [{ ...row(2), platform: { text_stream: true } }] }))
-      .mockResolvedValueOnce(Response.json({ events: [{ ...row(3), platform: { text_stream: false } }] }))
-      .mockResolvedValueOnce(Response.json({ events: [{ ...row(2), text: { content: 'complete' } }] }))
-    vi.stubGlobal('fetch', fetch)
-    const done = pollMeerkat(config, { ...opts, defer, cursor: undefined, start: 'earliest' }, signal)
-    await waitUntil(() => defer.mock.calls.length > 0)
-    expect(opts.saveCursor).not.toHaveBeenCalled()
-    release.resolve()
-    expect(await done).toBe(1)
-    expect(Object.fromEntries(fetch.mock.calls[0]![0].searchParams)).toEqual({ limit: '500', start: 'earliest' })
-    expect(defer.mock.calls).toMatchObject([[{ local_id: '1' }, 'not_found'], [{ local_id: '2' }, 'streaming']])
-    expect(opts.receive.mock.calls[0]![0].local_id).toBe('3')
-    expect(opts.saveCursor).toHaveBeenCalledWith(next)
-    expect(await readMeerkatMessage(config, events[1]!, signal)).toMatchObject({ text: { content: 'complete' } })
-  })
-
-  it.each([{ events: [] }, { events: [row(9)] }])('defers a missing target and delivers the next message (%#)', async window => {
-    const opts = options(), defer = vi.fn()
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(page([event(1, group), event(2, group)]))
-      .mockResolvedValueOnce(Response.json(window))
-      .mockResolvedValueOnce(Response.json({ events: [row(2)] })))
-    expect(await pollMeerkat(config, { ...opts, defer }, signal)).toBe(1)
-    expect(defer).toHaveBeenCalledWith(expect.objectContaining({ local_id: '1' }), 'not_found')
-    expect(opts.receive.mock.calls.map(([event]) => event.local_id)).toEqual(['2'])
-    expect(opts.saveCursor).toHaveBeenCalledWith(next)
-  })
-
-  it('holds the checkpoint on a failed deferral or a transient read error', async () => {
-    const opts = options(), deny = vi.fn(async () => { throw new Error('queue full') })
-    const events = [event(1, group), event(2, group)]
-    vi.stubGlobal('fetch', async (url: URL) => url.pathname.endsWith('/feed') ? page(events)
-      : url.searchParams.get('around') === '1' ? new Response(null, { status: 404 }) : new Response(null, { status: 503 }))
-    await expect(pollMeerkat(config, opts, signal)).rejects.toThrow('not_found')
-    await expect(pollMeerkat(config, { ...opts, defer: deny }, signal)).rejects.toThrow('queue full')
-    const defer = vi.fn()
-    await expect(pollMeerkat(config, { ...opts, defer }, signal)).rejects.toMatchObject({ route: 'events', status: 503 })
-    expect(defer).toHaveBeenCalledTimes(1)
-    expect(opts.saveCursor).not.toHaveBeenCalled()
-    expect(opts.receive).not.toHaveBeenCalled()
-  })
-
-  it.each(['source', 'room'])('rechecks the %s after fetching concurrent reads', async scope => {
-    const opts = options()
-    let active = true
-    vi.stubGlobal('fetch', async (url: URL) => {
-      if (url.pathname.endsWith('/feed')) return page([event(1, group), event(2, group)])
-      active = false
-      return Response.json({ events: [row(Number(url.searchParams.get('around')))] })
-    })
-    await pollMeerkat(config, { ...opts, isActive: () => scope !== 'source' || active, acceptsChat: () => scope !== 'room' || active }, signal)
-    expect(opts.receive).not.toHaveBeenCalled()
-    if (scope === 'source') expect(opts.saveCursor).not.toHaveBeenCalled()
-    else expect(opts.saveCursor).toHaveBeenCalledWith(next)
-  })
-
-  it('applies the same identity and recall filters to a deferred read', async () => {
-    const index = event(1, group)
-    const fetch = vi.fn()
-      .mockResolvedValueOnce(Response.json({ events: [{ ...row(1), chatid: 'R:other' }] }))
-      .mockResolvedValueOnce(Response.json({ events: [{ ...row(1), platform: { recalled: true, text_stream: true } }] }))
-      .mockResolvedValueOnce(Response.json({ events: [{ ...row(1), platform: { sender: { kind: 'self' } } }] }))
-    vi.stubGlobal('fetch', fetch)
-    await expect(readMeerkatMessage(config, { ...index, account_id: 'other' }, signal)).rejects.toThrow('account mismatch')
-    expect(fetch).not.toHaveBeenCalled()
-    await expect(readMeerkatMessage(config, index, signal)).rejects.toThrow('identity differs')
-    expect(await readMeerkatMessage(config, index, signal)).toBeUndefined()
-    expect(await readMeerkatMessage(config, index, signal)).toBeUndefined()
-  })
-
-  const cursorKey = wecomState.feedCursor(endpoint, account)
-  const queueKey = wecomState.deferred(endpoint, account)
-  function consumer() {
-    const state = new Map<string, unknown>([[cursorKey, head]])
-    const settings = wecomKind.schema.parse({})
-    const ctx = { config: () => settings, atomic: (work: () => unknown) => work(),
-      state: { get: (key: string) => state.get(key), set: (key: string, value: unknown) => {
-        if (value === undefined) state.delete(key)
-        else state.set(key, structuredClone(value))
-      } } } as unknown as SourceContext
-    const receive = vi.fn()
-    return { state, settings, receive, read: () => consumeFeed(ctx, config, settings, signal, () => true, receive) }
-  }
-
-  it.each([400, 409, 410])('requires an explicit recovery after a rejected cursor (%i) and applies it once', async status => {
-    const { state, settings, read } = consumer()
-    const fetch = vi.fn().mockResolvedValueOnce(Response.json({ code: 'policy_version_changed' }, { status }))
-      .mockResolvedValueOnce(page([event(1, group)])).mockResolvedValueOnce(Response.json({ events: [row(1)] }))
-      .mockResolvedValueOnce(page([]))
-    vi.stubGlobal('fetch', fetch)
-    await expect(read()).rejects.toThrow('recovery position')
-    await expect(read()).rejects.toThrow('recovery position')
-    expect(fetch).toHaveBeenCalledTimes(1)
-    expect(state.get(cursorKey)).toBe(head)
-    settings.resetVersion++
-    settings.resetStart = 'earliest'
-    expect(await read()).toMatchObject({ count: 1 })
-    expect(fetch.mock.calls[1]![0].searchParams.get('start')).toBe('earliest')
-    await read()
-    expect(fetch.mock.calls[3]![0].searchParams.get('cursor')).toBe(next)
-  })
-
-  it('discards deferred history only when the new head is checkpointed', async () => {
-    const { state, settings, read, receive } = consumer()
-    state.set(queueKey, [{ event: event(1, group), reason: 'streaming', retryAt: 0, attempts: 0 }])
-    const fetch = vi.fn().mockRejectedValueOnce(new Error('connection lost')).mockResolvedValueOnce(page([]))
-    vi.stubGlobal('fetch', fetch)
-    settings.resetVersion++
-    await expect(read()).rejects.toThrow('connection lost')
-    expect(state.get(cursorKey)).toBe(head)
-    expect(state.has(queueKey)).toBe(true)
-    await read()
-    expect(fetch.mock.calls.every(([url]) => url.searchParams.get('start') === 'head')).toBe(true)
-    expect(receive).not.toHaveBeenCalled()
-    expect(state.get(cursorKey)).toBe(next)
-    expect(state.has(queueKey)).toBe(false)
-  })
-
-  it('delivers a completed deferred row, limits missing-row retries, and advances other conversations', async () => {
-    const { state, read, receive } = consumer()
-    state.set(queueKey, [1, 2].map(id => ({ event: event(id, group), reason: 'not_found', retryAt: 0, attempts: 7 })))
-    const dm = event(3, '200')
-    const fetch = vi.fn().mockResolvedValueOnce(Response.json({ events: [row(1)] }))
-      .mockResolvedValueOnce(new Response(null, { status: 404 }))
-      .mockResolvedValueOnce(page([dm])).mockResolvedValueOnce(Response.json({ events: [message(dm, 'DM')] }))
-    vi.stubGlobal('fetch', fetch)
-    expect(await read()).toMatchObject({ pending: 0, failed: 1 })
-    expect(state.has(queueKey)).toBe(false)
-    expect(state.get(wecomState.failed(endpoint, account))).toMatchObject({ count: 1, last: { event: { local_id: '2' } } })
-    expect(receive.mock.calls.map(call => call[2].local_id)).toEqual(['1', '3'])
-    expect(state.get(cursorKey)).toBe(next)
-  })
-
-  it('does not stop DMs when the group user ID is missing', async () => {
-    const { calls } = mockPlatform([event(1, group), event(2, '200')])
-    vi.stubEnv('WECOM_PLATFORM_USER_ID', undefined)
-    const receive = vi.fn(), source = start(new Map(), receive, { mentionsOnly: true })
+  it('requires a fresh signature over the original bytes, a valid account and a matching reply target', async () => {
+    mockPlatform([])
+    const receive = vi.fn(), source = start(new Map(), receive)
     try {
-      await waitUntil(() => calls.some(url => url.searchParams.get('cursor') === next))
+      expect(await source.post(row, { method: 'GET' })).toBe(405)
+      expect(await source.post(row, { type: 'text/plain' })).toBe(415)
+      expect(await source.post(row, { signature: '' })).toBe(401)
+      expect(await source.post(row, { signature: 'sha256=' + '0'.repeat(64) })).toBe(401)
+      expect(await source.post(row, { timestamp: '1' })).toBe(401)
+      expect(await source.post(row, { timestamp: String(Math.floor(Date.now() / 1000) + 600) })).toBe(401)
+      expect(await source.post('{')).toBe(400)
+      expect(await source.post('x'.repeat(1024 * 1024 + 1))).toBe(413)
+      expect(await source.post({ ...row, account_id: 'other' })).toBe(403)
+      expect(await source.post({ ...row, reply_target: { account_id: account, chatid: 'R:other' } })).toBe(400)
+      expect(await source.post({ ...row, reply_target: { account_id: 'other', chatid: group } })).toBe(400)
+      expect(receive).not.toHaveBeenCalled()
+      expect(await source.post(JSON.stringify(row, null, 2) + '\n')).toBe(204)
+      expect(await source.post(row, { signature: 'sha256=' + '0'.repeat(64) })).toBe(401)
       expect(receive).toHaveBeenCalledTimes(1)
-      expect(receive).toHaveBeenCalledWith(expect.objectContaining({ addressed: 'direct' }))
-      expect(source.context.report).toHaveBeenCalledWith('meerkat', expect.objectContaining({ state: 'error', detail: expect.stringContaining('Groups skipped') }))
+      vi.stubEnv('WECOM_WEBHOOK_SECRET', undefined)
+      expect(await source.post(row)).toBe(503)
     } finally { await source.close() }
+  })
+
+  it('uses the signed peer as the DM reply target, preserving the original thread', async () => {
+    mockPlatform([])
+    const receive = vi.fn(), source = start(new Map(), receive, { allowReplies: true })
+    const dm = message(event(2, 'S:100_200'), 'hello')
+    try {
+      expect(await source.post({ ...dm, reply_target: { account_id: account, touser: '300' } })).toBe(400)
+      expect(await source.post({ ...dm, reply_target: { account_id: account, touser: '200' } })).toBe(204)
+      expect(receive.mock.calls[0]![0]).toMatchObject({ channel: { thread: 'wecom:S:100_200', address: { chatId: '200' } } })
+    } finally { await source.close() }
+  })
+
+  it('keeps delivery notifications out of intake and suppresses late replay after recall', async () => {
+    mockPlatform([])
+    const receive = vi.fn(), source = start(new Map(), receive)
+    try {
+      expect(await source.post({ event_type: 'message.delivered', account_id: account, delivery: { operation_id: '1' }, message: row })).toBe(204)
+      expect(await source.post(recalled)).toBe(204)
+      expect(await source.post(row)).toBe(204)
+      expect(receive).not.toHaveBeenCalled()
+    } finally { await source.close() }
+  })
+
+  it('stores only a pointer for frozen streams and reads the complete message after restart', async () => {
+    const platform = mockPlatform([event(1, group)])
+    const state = new Map<string, unknown>(), receive = vi.fn(), source = start(state, receive)
+    try {
+      expect(await source.post(fragment)).toBe(204)
+      expect(await source.post(fragment)).toBe(204)
+      expect(state.size).toBe(1)
+      expect(JSON.stringify([...state.values()])).not.toContain(row.text.content)
+      expect(receive).not.toHaveBeenCalled()
+    } finally { await source.close() }
+    const next = start(state, receive)
+    try {
+      await waitUntil(() => receive.mock.calls.length === 1)
+      expect(receive.mock.calls[0]![0].text).toBe('text 1')
+      expect(next.context.state.keys(wecomState.streams)).toEqual([])
+      expect(platform.calls.map(url => url.pathname)).toEqual(['/v1/accounts/100/events'])
+      expect(await next.post(fragment)).toBe(204)
+      expect(next.context.state.keys(wecomState.streams)).toEqual([])
+    } finally { await next.close() }
+  })
+
+  it('keeps unfinished streams pending and cancels them on recall', async () => {
+    const platform = mockPlatform([event(1, group)])
+    platform.messages.set('1', fragment)
+    const state = new Map<string, unknown>(), receive = vi.fn(), first = start(state, receive)
+    try { expect(await first.post(fragment)).toBe(204) } finally { await first.close() }
+    const second = start(state, receive)
+    try {
+      await waitUntil(() => vi.mocked(second.context.report).mock.calls.length > 0)
+      expect([...state.values()]).toMatchObject([{ attempts: 1 }])
+      expect(await second.post(recalled)).toBe(204)
+      expect(second.context.state.keys(wecomState.streams)).toEqual([])
+      expect(receive).not.toHaveBeenCalled()
+    } finally { await second.close() }
   })
 })

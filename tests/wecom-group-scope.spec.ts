@@ -3,8 +3,7 @@ import { Engine, MemoryRepositories, type Candidate, type Thread, type Trigger }
 import { SettingsSchema, settingsPolicy } from '../src/policy.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
 import { wecomKind } from '../src/sources/wecom.ts'
-import { waitUntil } from './fixtures/async.ts'
-import { account, event, group, message, mockPlatform, next, start, time } from './fixtures/meerkat.ts'
+import { account, event, group, message, mockPlatform, start, time } from './fixtures/meerkat.ts'
 
 const otherGroup = 'R:71'
 const member = '200', colleague = '204'
@@ -45,7 +44,7 @@ describe('企业微信接收与新工单准入', () => {
     const received: Trigger[] = []
     const source = start(new Map(), async trigger => { received.push(trigger) }, { mentionsOnly })
     try {
-      await waitUntil(() => platform.calls.some(url => url.searchParams.get('cursor') === next))
+      await platform.push(source)
       expect(received.map(trigger => [trigger.meta.localId, trigger.addressed])).toEqual(expected)
     } finally { await source.close() }
   })
@@ -104,9 +103,9 @@ describe('企业微信接收与新工单准入', () => {
     expect(current().revalidate(mandate)).toBe(false)
   })
   it.each([
-    { name: '仅关注群', allGroups: false, hydrated: ['1', '2', '3', '4'], scopeRows: [group], accepted: ['4'] },
-    { name: '包含其他群', allGroups: true, hydrated: ['1', '2', '3', '4', '5', '6'], scopeRows: [group, 'otherGroups'], accepted: ['4', '6'] },
-  ])('$name', async ({ allGroups, hydrated, scopeRows, accepted }) => {
+    { name: '仅关注群', allGroups: false, listened: ['1', '2', '3', '4'], scopeRows: [group], accepted: ['4'] },
+    { name: '包含其他群', allGroups: true, listened: ['1', '2', '3', '4', '5', '6'], scopeRows: [group, 'otherGroups'], accepted: ['4', '6'] },
+  ])('$name', async ({ allGroups, listened, scopeRows, accepted }) => {
     const wire = conversation.map((row, i) => event(i + 1, row.room))
     const platform = mockPlatform(wire)
     conversation.forEach((row, i) => {
@@ -140,11 +139,11 @@ describe('企业微信接收与新工单准入', () => {
         title: '统一设置页账户名用词', scope: '设置页中文文案', reason: '已给出替换词和修改范围' })
     }, { allGroups })
     try {
-      await waitUntil(() => platform.calls.some(url => url.searchParams.get('cursor') === next))
-      expect(platform.calls.filter(url => url.pathname.endsWith('/events')).map(url => url.searchParams.get('around'))).toEqual(hydrated)
+      await platform.push(source)
+      expect(platform.calls).toHaveLength(0)
       const decisions = [group, otherGroup].flatMap(id => repo.decisions.byThread(`wecom:${id}`))
       const reviewed = decisions.flatMap(decision => decision.triggerIds.map(id => repo.triggers.get(id)!.meta.localId))
-      expect(reviewed).toEqual(hydrated)
+      expect(reviewed).toEqual(listened)
       expect(assessed.flatMap(candidate => candidate.triggers.map(trigger => trigger.meta.localId))).toEqual(accepted)
       const tickets = repo.tickets.list().reverse()
       expect(tickets.map(ticket => repo.triggers.get(ticket.origin.triggerId)?.meta.localId)).toEqual(accepted)

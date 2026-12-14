@@ -1,3 +1,7 @@
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
+import type { IncomingMessage } from 'node:http'
+import type AttachmentStore from '@deepseek-ai/dsh-attachment'
+import type { ImageAttachmentRef, ImageMediaType } from '@deepseek-ai/dsh-attachment'
 import { z } from 'zod'
 import { key } from '../core/ids.ts'
 import { family } from '../kv.ts'
@@ -5,22 +9,13 @@ import type { SourceContext } from './host.ts'
 
 export interface WeComStoredMessage { id: string; roomId: string; from: string; at: string; text: string; bot?: boolean; msgType?: string }
 export interface WeComQuote { localId: string; senderId?: string; sendTime?: number }
-interface DeferredMessage {
-  event: MeerkatEvent
-  reason: 'not_found' | 'streaming'
-  attempts: number
-  retryAt: number
-}
-
-type Account = [baseUrl: string, accountId: string]
+export type MessagePointer = z.infer<typeof identity> & { target: string; sender: string }
 export const wecomState = {
-  feedCursor: family<string, Account>('wecom-feed-cursor:'),
-  reset: family<number, Account>('wecom-feed-reset:'),
-  blocked: family<string, Account>('wecom-feed-blocked:'),
-  deferred: family<DeferredMessage[], Account>('wecom-feed-deferred:'),
-  failed: family<{ count: number; last: DeferredMessage }, Account>('wecom-feed-failed:'),
+  streams: family<MessagePointer & { attempts: number; retryAt: number }>('wecom-stream:'),
+  images: family<{ message: MeerkatMessage; target: string; attempts: number; retryAt: number }[], [string, string]>('wecom-image-queue:'),
+  recalled: family<boolean>('wecom-recalled:'),
   sendAttempt: family<{ operationId?: string; unavailableFor?: string; quote?: WeComQuote; result?: 'sent' | 'gone' }>('wecom-send-attempt:'),
-  feedMessages: family<WeComStoredMessage[], [accountId: string, chatId: string]>('wecom-feed-messages:'),
+  messages: family<WeComStoredMessage[], [accountId: string, chatId: string]>('wecom-messages:'),
 }
 
 export interface MeerkatConfig {
@@ -41,15 +36,11 @@ export function meerkatConfigFromEnv(): MeerkatConfig | undefined {
 
 const id = z.string().min(1)
 const identity = z.object({ account_id: id, chatid: id, local_id: id, event_id: id })
-const feedEvent = identity.extend({
-  mutation_id: id, kind: id, direction: id, msgtype: id, origin: z.string().optional(),
-  occurred_at: z.string().optional(), committed_at: z.string().optional(),
-})
-export type MeerkatEvent = z.infer<typeof feedEvent>
-
 // Keep only fields that can be displayed. Media slots and legacy raw objects may contain credentials.
 const mediaFields = z.object({
-  media: z.array(z.object({ filename: z.string().optional() })).optional(),
+  media: z.array(z.object({
+    filename: z.string().optional(), sha256: z.string().regex(/^[a-fA-F0-9]{64}$/).optional().catch(undefined),
+  })).optional(),
   raw: z.object({
     file_name: z.string().optional(), text: z.string().optional(), title: z.string().optional(),
     nick_name: z.string().optional(), address: z.string().optional(), desc: z.string().optional(),
@@ -57,7 +48,7 @@ const mediaFields = z.object({
 })
 const messageRow = identity.extend({
   from: z.string().optional(), direction: id, msgtype: id, msgid: z.string().optional(),
-  msgtime: z.number().optional(), send_time: z.string().optional(),
+  created_at: z.string().optional(), msgtime: z.number().optional(), send_time: z.string().optional(),
   text: z.object({ content: z.string().optional(), mentioned_list: z.array(z.string()).optional() }).optional(),
   file: mediaFields.optional().catch(undefined), image: mediaFields.optional().catch(undefined),
   platform: z.object({
@@ -69,6 +60,66 @@ const messageRow = identity.extend({
   }).optional(),
 })
 export type MeerkatMessage = z.infer<typeof messageRow>
+
+export interface WeComImage { key: string; ref: ImageAttachmentRef }
+
+function imageType(data: Buffer): ImageMediaType | undefined {
+  if (data.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) return 'image/png'
+  if (data.subarray(0, 3).equals(Buffer.from('ffd8ff', 'hex'))) return 'image/jpeg'
+  if (['GIF87a', 'GIF89a'].includes(data.toString('latin1', 0, 6))) return 'image/gif'
+  if (data.toString('latin1', 0, 4) === 'RIFF' && data.toString('latin1', 8, 12) === 'WEBP') return 'image/webp'
+}
+
+/** Never fetch a URL or object key from the message. Only the account's message-bound media route gets the token. */
+async function readSlot(config: MeerkatConfig, message: MeerkatMessage, index: number, digest: string | undefined,
+  limit: number, signal: AbortSignal): Promise<Buffer> {
+  if (config.accountId !== message.account_id || !/^[1-9]\d*$/.test(message.local_id)) throw new Error('Invalid media identity')
+  const url = new URL(`v1/accounts/${encodeURIComponent(config.accountId)}/messages/${message.local_id}/media/${index}`,
+    config.baseUrl.replace(/\/?$/, '/'))
+  url.searchParams.set('chatid', message.chatid)
+  if (digest) url.searchParams.set('sha256', digest)
+  const response = await fetch(url, { headers: { Authorization: 'Bearer ' + config.token }, redirect: 'error',
+    signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]) })
+  if (response.status !== 200 || !response.body || Number(response.headers.get('content-length')) > limit) {
+    await response.body?.cancel()
+    throw new MeerkatHttpError(response.status, 'media')
+  }
+  const chunks: Uint8Array[] = []
+  let size = 0
+  for await (const chunk of response.body) {
+    size += chunk.byteLength
+    if (size > limit) throw new Error('Meerkat image exceeds attachment limits')
+    chunks.push(chunk)
+  }
+  const data = Buffer.concat(chunks)
+  if (digest && createHash('sha256').update(data).digest('hex') !== digest.toLowerCase()) throw new Error('Media digest mismatch')
+  return data
+}
+
+export async function saveMeerkatImages(platform: MeerkatConfig, message: MeerkatMessage, store: AttachmentStore,
+  signal: AbortSignal, lastAttempt: boolean) {
+  const slots = (message.msgtype === 'image' ? message.image : message.platform?.body)?.media
+  // A frozen snapshot may predate media upload. A standalone image is always slot zero.
+  const count = slots?.length || 1
+  const limits = store.imageLimits
+  const images: WeComImage[] = []
+  let remaining = limits.maxMessageImageBytes
+  for (let index = 0; index < Math.min(count, limits.maxImagesPerMessage) && remaining > 0; index++) {
+    signal.throwIfAborted()
+    try {
+      const data = await readSlot(platform, message, index, slots?.[index]?.sha256, Math.min(remaining, limits.maxImageBytes), signal)
+      remaining -= data.length
+      const mediaType = imageType(data)
+      if (!mediaType) continue
+      const ref = await store.saveImage({ data, mediaType, name: `wecom-${index + 1}.${mediaType.slice(6)}` })
+      images.push({ key: 'wcimg_' + key(message.account_id, message.chatid, message.event_id, String(index)), ref })
+    } catch (error) {
+      signal.throwIfAborted()
+      if (!lastAttempt && (!(error instanceof MeerkatHttpError) || [404, 408, 429].includes(error.status) || error.status >= 500)) throw error
+    }
+  }
+  return { images, missing: count - images.length }
+}
 
 const typeNames = new Map(Object.entries({
   image: '图片', file: '文件', gif: '动图', video: '视频', voice: '语音', location: '位置', card: '卡片',
@@ -94,21 +145,16 @@ export function meerkatMessageText(message: MeerkatMessage): string | undefined 
   return [`[${label}]`, ...summary].join(' ')
 }
 
-type MeerkatProblem = 'service_unavailable' | 'operation_not_found' | 'sync_ingest_required' | 'policy_version_changed' | 'feed_reset'
-/** Identifies cursor errors and delivery failures without exposing the upstream response body. */
+type MeerkatProblem = 'service_unavailable' | 'operation_not_found'
+/** Classifies API errors without exposing response bodies or credentials. */
 export class MeerkatHttpError extends Error {
   constructor(readonly status: number, readonly route: string, readonly problem?: MeerkatProblem) {
-    const detail = problem === 'feed_reset' ? ' (feed_reset; review the saved cursor)' : problem ? ` (${problem})` : ''
+    const detail = problem ? ` (${problem})` : ''
     super(`Meerkat ${route} HTTP ${status}${detail}`)
   }
 }
 
 async function requestProblem(response: Response, route: string): Promise<MeerkatProblem | undefined> {
-  if (route === 'feed' && response.status === 410) return 'feed_reset'
-  if (route === 'feed' && response.status === 409) {
-    const body = await response.json().catch(() => null)
-    if (body?.code === 'sync_ingest_required' || body?.code === 'policy_version_changed') return body.code
-  }
   // Meerkat redacts 5xx details. A genuine service_unavailable can only arm a same-key ledger check.
   const unavailable = route === 'messages' && response.status === 503
   const lookupMiss = route === 'operations/lookup' && response.status === 404
@@ -125,7 +171,7 @@ async function request(config: MeerkatConfig, route: string, params: URLSearchPa
   options?: { idempotencyKey?: string; body?: unknown }): Promise<unknown> {
   const url = new URL(`v1/accounts/${encodeURIComponent(config.accountId)}/${route}`, config.baseUrl.replace(/\/?$/, '/'))
   url.search = params.toString()
-  const timeout = AbortSignal.timeout(route === 'feed' ? 40_000 : 15_000)
+  const timeout = AbortSignal.timeout(15_000)
   const response = await fetch(url, {
     method: options?.body === undefined ? 'GET' : 'POST',
     headers: { Authorization: `Bearer ${config.token}`, Accept: 'application/json',
@@ -151,27 +197,13 @@ export async function listMeerkatRooms(config: MeerkatConfig, signal?: AbortSign
   return Object.fromEntries(result.data.groups.map(group => [group.chat_id, group.name || group.chat_id]))
 }
 
-interface PollOptions {
-  cursor?: string
-  start?: 'head' | 'earliest'
-  wait?: number
-  pageSize: number
-  acceptsChat: (chatId: string) => boolean
-  isActive?: () => boolean
-  receive: (event: MeerkatEvent, message: MeerkatMessage) => Promise<void>
-  /** Must persist the pending read before resolving so that the page can be checkpointed. */
-  defer?: (event: MeerkatEvent, reason: 'not_found' | 'streaming') => void | Promise<void>
-  saveCursor: (cursor: string) => void | Promise<void>
-}
-
-const feedPage = z.object({ events: z.array(feedEvent), next_cursor: id })
 const eventList = z.object({ events: z.array(z.unknown()) })
 
-/** Read the current row, including subsequent stream revisions that never produce another feed entry. */
-export async function readMeerkatMessage(config: MeerkatConfig, event: MeerkatEvent,
+/** Webhooks contain only the first snapshot of a stream. */
+export async function readMeerkatMessage(config: MeerkatConfig, event: MessagePointer,
   signal: AbortSignal): Promise<MeerkatMessage | 'not_found' | 'streaming' | undefined> {
   signal.throwIfAborted()
-  if (event.account_id !== config.accountId) throw new Error('Meerkat feed account mismatch')
+  if (event.account_id !== config.accountId) throw new Error('Meerkat account mismatch')
   const params = new URLSearchParams({ chatid: event.chatid, around: event.local_id, limit: '1' })
   let result: unknown
   try { result = await request(config, 'events', params, signal) }
@@ -185,14 +217,13 @@ export async function readMeerkatMessage(config: MeerkatConfig, event: MeerkatEv
     const row = identity.safeParse(raw)
     if (!row.success || row.data.event_id !== event.event_id) continue
     if (row.data.account_id !== event.account_id || row.data.chatid !== event.chatid || row.data.local_id !== event.local_id) {
-      throw new Error('Meerkat message identity differs from feed event')
+      throw new Error('Meerkat message identity differs from webhook')
     }
     const message = messageRow.safeParse(raw)
     if (!message.success) throw new Error('Invalid Meerkat message')
-    const { direction, msgtype, platform } = message.data
-    if (!inbound(direction, msgtype, platform?.origin) || platform?.sender?.kind === 'system' ||
-        platform?.sender?.kind === 'self' || platform?.recalled) return
-    return platform?.text_stream ? 'streaming' : message.data
+    if (!inbound(message.data)) return
+    if ((message.data.from || message.data.platform?.sender?.id) !== event.sender) throw new Error('Meerkat sender mismatch')
+    return message.data.platform?.text_stream ? 'streaming' : message.data
   }
   // A deleted or not-yet-visible row may leave only neighbors in the window.
   return 'not_found'
@@ -201,59 +232,52 @@ export async function readMeerkatMessage(config: MeerkatConfig, event: MeerkatEv
 // Group membership changes and other client notices can carry the initiating member as a staff sender.
 const clientNotices = new Set(['system', 'client_tip', 'recall_notice', 'group_invite', 'group_remove',
   'group_quit', 'group_rename', 'group_event', 'top'])
-function inbound(direction: string, msgtype: string, origin?: string): boolean {
-  return direction === 'inbound' && (!origin || origin === 'inbound') && !clientNotices.has(msgtype)
+export function inbound({ direction, msgtype, platform }: MeerkatMessage): boolean {
+  return direction === 'inbound' && (!platform?.origin || platform.origin === 'inbound') && !clientNotices.has(msgtype) &&
+    !platform?.recalled && platform?.sender?.kind !== 'self' && platform?.sender?.kind !== 'system'
 }
 
-const readConcurrency = 4
+export const webhookPath = '/webhooks/wecom'
+const maxBody = 1024 * 1024
 
-/** Consume one full-account page. Both receive and defer must tolerate replay by mutation_id. */
-export async function pollMeerkat(config: MeerkatConfig, options: PollOptions, signal: AbortSignal): Promise<number> {
-  signal.throwIfAborted()
-  const params = new URLSearchParams({ limit: String(Math.min(options.pageSize, 500)) })
-  if (options.cursor) {
-    params.set('cursor', options.cursor)
-    params.set('wait', String(options.wait ?? 25))
-  } else {
-    params.set('start', options.start ?? 'head')
+/** Authenticate the exact bytes before decoding or accepting even a duplicate. */
+export async function readWebhook(req: IncomingMessage, secret: string): Promise<number | Webhook> {
+  if (req.method !== 'POST') return 405
+  if (req.headers['content-type']?.split(';')[0]?.trim().toLowerCase() !== 'application/json') return 415
+  const timestamp = req.headers['x-wecom-timestamp'], signature = req.headers['x-wecom-signature']
+  if (typeof timestamp !== 'string' || !/^\d{1,12}$/.test(timestamp) || Math.abs(Date.now() / 1000 - Number(timestamp)) > 300 ||
+      typeof signature !== 'string' || !/^sha256=[a-fA-F0-9]{64}$/.test(signature)) return 401
+  if (Number(req.headers['content-length']) > maxBody) return 413
+  const mac = createHmac('sha256', secret).update(timestamp + '.')
+  let size = 0
+  const chunks: Buffer[] = []
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    size += chunk.length
+    if (size > maxBody) return 413
+    mac.update(chunk)
+    chunks.push(chunk)
   }
-  const result = feedPage.safeParse(await request(config, 'feed', params, signal))
-  if (!result.success) throw new Error('Invalid Meerkat feed page')
-  if (params.get('start') === 'head' && result.data.events.length) throw new Error('Meerkat head returned unexpected events')
-  let count = 0
-  const accepted = new Set<string>()
-  const events = result.data.events.filter(event => {
-    if (event.account_id !== config.accountId) throw new Error('Meerkat feed account mismatch')
-    if (event.kind !== 'message.created' || !inbound(event.direction, event.msgtype, event.origin) || accepted.has(event.mutation_id)) return false
-    accepted.add(event.mutation_id)
-    return true
-  })
-  // Parallelize only the reads. Drain each batch before errors or a restart can trigger another page.
-  for (let i = 0; i < events.length; i += readConcurrency) {
-    signal.throwIfAborted()
-    if (options.isActive?.() === false) return count
-    const batch = events.slice(i, i + readConcurrency).filter(event => options.acceptsChat(event.chatid))
-    const reads = await Promise.allSettled(batch.map(event => readMeerkatMessage(config, event, signal)))
-    for (const [index, read] of reads.entries()) {
-      signal.throwIfAborted()
-      if (options.isActive?.() === false) return count
-      const event = batch[index]!
-      if (!options.acceptsChat(event.chatid)) continue
-      if (read.status === 'rejected') throw read.reason
-      if (read.value === undefined) continue
-      if (typeof read.value === 'string') {
-        if (!options.defer) throw new Error(`Meerkat message needs another read (${read.value})`)
-        await options.defer(event, read.value)
-        continue
-      }
-      await options.receive(event, read.value)
-      count++
-    }
-  }
-  signal.throwIfAborted()
-  if (options.isActive?.() !== false) await options.saveCursor(result.data.next_cursor)
-  return count
+  if (!timingSafeEqual(mac.digest(), Buffer.from(signature.slice(7), 'hex'))) return 401
+  let raw: unknown
+  try { raw = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks))) }
+  catch { return 400 }
+  const result = webhook.safeParse(raw)
+  return result.success ? result.data : 400
 }
+
+const target = z.object({ account_id: id, chatid: id.optional(), touser: id.optional(), conversation_id: id.optional() })
+const webhook = z.preprocess(value => {
+  // Frozen deliveries may use the original field names. Keep the same event identity.
+  if (!value || typeof value !== 'object' || !('id' in value) || 'event_id' in value) return value
+  const old = value as Record<string, unknown>
+  return { ...old, event_id: old.id, chatid: old.room_id, msgtype: old.type, from: old.sender,
+    text: { content: old.content_text, mentioned_list: old.mentions } }
+}, z.discriminatedUnion('event_type', [
+  messageRow.extend({ event_type: z.literal('message'), reply_target: target }),
+  z.object({ event_type: z.literal('message.delivered'), account_id: id, delivery: z.object({ operation_id: id }) }),
+  z.object({ event_type: z.literal('message.recalled'), account_id: id, message: identity }),
+]))
+export type Webhook = z.infer<typeof webhook>
 
 // The ledger's payload is opaque. Match the operation and its public receipt fields only.
 const operation = z.object({

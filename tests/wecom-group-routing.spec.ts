@@ -3,8 +3,7 @@ import { Engine, MemoryRepositories, type OutboundMessage, type Trigger } from '
 import { assessmentOutcome, SettingsSchema, settingsPolicy } from '../src/policy.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
 import { wecomKind } from '../src/sources/wecom.ts'
-import { waitUntil } from './fixtures/async.ts'
-import { account, event, group, mockPlatform, next, start } from './fixtures/meerkat.ts'
+import { account, event, group, mockPlatform, start } from './fixtures/meerkat.ts'
 
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs() })
 
@@ -33,7 +32,7 @@ describe('WeCom on the standard ticket lifecycle', () => {
     const received: Trigger[] = []
     const source = start(new Map(), async trigger => { engine.receive(trigger); received.push(trigger) }, config)
     try {
-      await waitUntil(() => platform.calls.some(url => url.searchParams.get('cursor') === next))
+      await platform.push(source)
       const trigger = received[0]!
       engine.evaluateDue()
       expect(engine.candidate(trigger.id)?.strength).toBe('explicit')
@@ -66,7 +65,7 @@ describe('WeCom on the standard ticket lifecycle', () => {
     const received: Trigger[] = []
     const source = start(new Map(), async trigger => { received.push(trigger) }, config)
     try {
-      await waitUntil(() => received.length === 3)
+      await platform.push(source)
       const [first, second, third] = received
       engine.receive(first!)
       engine.receive(second!)
@@ -88,7 +87,7 @@ describe('WeCom on the standard ticket lifecycle', () => {
     const received: Trigger[] = []
     const source = start(new Map(), async trigger => { engine.receive(trigger); received.push(trigger) }, config)
     try {
-      await waitUntil(() => platform.calls.some(url => url.searchParams.get('cursor') === next))
+      await platform.push(source)
       const id = received[0]!.id
       engine.evaluateDue()
       if (mode === 'off') expect(engine.candidate(id)).toBeUndefined()
