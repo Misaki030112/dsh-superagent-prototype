@@ -11,6 +11,8 @@ import type { ChannelLink, ChannelLinks, SourceInstance, SourceKind, TriggerCont
  * Claims each registered kind's health entries on HealthBoard and mediates access to source channels, links, environment variables, and thread context readers for Runtime, Settings, Outbox, and MasterAssessor.
  */
 export class SourceRegistry implements SourceScope {
+  /** Wake event-driven Sources when their configuration changes without a restart. */
+  readonly changes = new EventTarget()
   private readonly kinds = new Map<string, SourceKind>()
   private readonly health = new Map<string, HealthEntry>()
   constructor(private readonly settings: () => Settings, private readonly board: Pick<HealthBoard, 'claim'> = new HealthBoard(),
@@ -72,11 +74,21 @@ export class SourceRegistry implements SourceScope {
     const parsed = policy.schema.safeParse(rest)
     return { ...parsed.success ? parsed.data : policy.schema.parse({}), admission: AdmissionTableSchema.safeParse(admission ?? {}).data ?? {} }
   }
+  /** Reject invalid configuration even for Sources that keep their identity while intake is off. */
+  private identity(kind: SourceKind, settings: Settings) {
+    const stored = settings.sources[kind.kind]
+    if (!kind.independentIdentity && !(stored?.enabled ?? kind.defaultEnabled ?? true)) return
+    return kind.schema.safeParse(stored?.config ?? {}).data
+  }
+  canSend(id: string, settings = this.settings()): boolean {
+    const kind = this.kinds.get(id)
+    return !!kind && !!this.identity(kind, settings)
+  }
   channelAllowed(channel: { source: string; address: Record<string, string> }, settings = this.settings()): boolean {
     const kind = this.kinds.get(channel.source)
     if (!kind) return false
-    const instance = this.resolve(kind, settings.sources[channel.source])
-    return instance.enabled && (kind.channel?.allowed?.(channel.address, instance.config) ?? true)
+    const config = this.identity(kind, settings)
+    return !!config && (kind.channel?.allowed?.(channel.address, config) ?? true)
   }
   /** Environment variable declarations for every installed kind, whether enabled or disabled. */
   declarations(): { kind: string; variables: readonly VariableSpec[] }[] {
@@ -84,17 +96,17 @@ export class SourceRegistry implements SourceScope {
   }
   environments(settings = this.settings()) {
     return [...this.kinds.values()].sort((a, b) => a.kind.localeCompare(b.kind)).flatMap(kind => {
-      const instance = this.resolve(kind, settings.sources[kind.kind])
-      return kind.environment && instance.enabled ? [{ kind, environment: kind.environment, config: instance.config }] : []
+      const config = kind.environment && this.identity(kind, settings)
+      return kind.environment && config ? [{ kind, environment: kind.environment, config }] : []
     })
   }
   /**
-   * Sends a message idempotently through its Channel's kind; returns `'waiting'` while the kind is not installed, or
+   * Sends a message idempotently through its Channel's kind; returns `'waiting'` while the identity is unavailable, or
    * `'gone'` when the target (or a kind without channels) can never receive it.
    */
   async send(message: OutboundMessage, commands: Commands): Promise<'sent' | 'gone' | 'waiting'> {
     const kind = this.kinds.get(message.channel.source)
-    if (!kind) return 'waiting'
+    if (!kind || !this.identity(kind, this.settings())) return 'waiting'
     return kind.channel ? kind.channel.send({ commands }, message) : 'gone'
   }
   link(channel: ChannelRef, links: ChannelLinks): ChannelLink {
@@ -133,6 +145,7 @@ export class SourceRegistry implements SourceScope {
   /** Falls back to schema defaults and disables the instance when stored configuration fails validation. */
   private resolve(kind: SourceKind, stored: { enabled: boolean; config: Record<string, unknown> } | undefined): SourceInstance {
     const parsed = kind.schema.safeParse(stored?.config ?? {})
-    return { id: kind.kind, kind: kind.kind, enabled: parsed.success && (stored?.enabled ?? true), config: parsed.success ? parsed.data : kind.schema.parse({}) }
+    return { id: kind.kind, kind: kind.kind, enabled: parsed.success && (stored?.enabled ?? kind.defaultEnabled ?? true),
+      config: parsed.success ? parsed.data : kind.schema.parse({}) }
   }
 }

@@ -1,12 +1,17 @@
 import { execFile, spawn } from 'node:child_process'
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SENSITIVE_ENV_PATTERN, type SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
-import { GIT_LOCATION, agentVariables, credentialHelper, runAsWorker, verifyDirectory, withoutDirectory, workerBin, workerGitConfig, writeEnvironment }
+import { GIT_LOCATION, agentVariables, credentialHelper, runAsWorker, verifyDirectory, verifyEnvironment, withoutDirectory, workerBin, workerGitConfig, writeEnvironment }
   from '../src/infra/environment.ts'
+import { startGithubWorker, type GithubWorker } from '../src/infra/github-worker.ts'
+import type { GithubApp, GithubScope } from '../src/sources/github-app.ts'
+import * as deploymentChecks from '../src/deployment.ts'
+import { Setup } from '../src/app/setup.ts'
+import { SettingsSchema } from '../src/policy.ts'
 import { CliError } from '../src/infra/commands.ts'
 import { testDeployment } from './fixtures/deployment.ts'
 import { gitEnv } from './fixtures/git.ts'
@@ -79,7 +84,7 @@ describe('agent git configuration', () => {
     const deployment = testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: '/opt/agent tools/gh' } })
     await writeEnvironment(deployment, [])
     // Operator identity variables and git's fallback from the OS username must not apply to worker commits.
-    const env = workerEnv({ PATH: process.env.PATH, HOME: home, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.abbrev', GIT_CONFIG_VALUE_0: '12', GIT_AUTHOR_NAME: 'Operator', GIT_COMMITTER_EMAIL: 'operator@example.com', ...agentVariables(dir) })
+    const env = workerEnv({ PATH: process.env.PATH, HOME: home, LC_ALL: 'C', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.abbrev', GIT_CONFIG_VALUE_0: '12', GIT_AUTHOR_NAME: 'Operator', GIT_COMMITTER_EMAIL: 'operator@example.com', ...agentVariables(dir) })
     const git = async (...args: string[]): Promise<string> => (await exec('git', args, { cwd: dir, env })).stdout.trim()
     await git('init', '-q', 'repo')
     await exec('git', ['-C', 'repo', 'remote', 'add', 'origin', 'git@github.com:acme/widgets.git'], { cwd: dir, env })
@@ -182,5 +187,130 @@ describe('the repository the host\'s environment names', () => {
       for (const name of GIT_LOCATION) expect(env, name).not.toHaveProperty(name)
       expect(env.GIT_CEILING_DIRECTORIES).toBe(dir)
     } finally { vi.unstubAllEnvs() }
+  })
+})
+
+describe('GitHub App worker commands', () => {
+  let worker: GithubWorker
+  afterEach(() => worker?.close())
+  async function fixture(script: string) {
+    const cli = program(join(dir, 'real', 'gh'), script)
+    const lifetime = new AbortController()
+    const grant = new AbortController()
+    const token = vi.fn(async (scope: GithubScope) => 'private-' + scope)
+    const invalidate = vi.fn()
+    const app = { token, invalidate, signal: grant.signal } as unknown as GithubApp
+    const deployment = testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli, app } })
+    worker = await startGithubWorker(deployment, lifetime.signal)
+    await writeEnvironment(deployment, [], worker)
+    const env = workerEnv({ PATH: workerBin(dir) + ':' + process.env.PATH, HOME: dir, ...agentVariables(dir) })
+    const gh = (...args: string[]) => exec('gh', args, { cwd: dir, env: { ...env, GH_CONFIG_DIR: '/operator', GH_DEBUG: 'api',
+      GH_TOKEN: 'personal', GH_ENTERPRISE_TOKEN: 'enterprise', DSH_GITHUB_APP_SECRETS_FILE: '/operator/file' } })
+    const credential = (input: string, verb = 'fill') => {
+      const command = exec('git', ['credential', verb], { cwd: dir, env, timeout: 10_000 })
+      command.child.stdin?.end(input + '\n\n')
+      return command
+    }
+    return { deployment, grant, lifetime, token, invalidate, gh, credential }
+  }
+  it('keeps the App credential service through shim updates, then tears it down and restores the operator environment', async () => {
+    const cli = program(join(dir, 'real', 'gh'), '[ "$GH_TOKEN" = "installation" ] || exit 2; echo ok')
+    const stop = vi.fn()
+    const lifetime = new AbortController()
+    const app = { token: async () => 'installation', stop, signal: new AbortController().signal } as unknown as GithubApp
+    const deployment = testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli, app } })
+    const resolved = vi.spyOn(deploymentChecks, 'resolveDeployment').mockResolvedValue(deployment)
+    const context = { subprocess: subprocess(workerGitConfig(dir)) } as never
+    vi.stubEnv('GH_CONFIG_DIR', '/operator')
+    vi.stubEnv('GH_DEBUG', 'api')
+    vi.stubEnv('GH_TOKEN', 'personal')
+    const setup = new Setup({ context, store: { get: () => undefined, set: vi.fn() }, machine: deployment, lifetime: lifetime.signal, restart: vi.fn() })
+    try {
+      expect(await setup.run(SettingsSchema.parse({}))).toBe(true)
+      const folder = dirname(process.env.GH_CONFIG_DIR!)
+      expect(folder).not.toBe('/')
+      expect(process.env.GH_DEBUG).toBeUndefined()
+      expect(process.env.GH_TOKEN).toBeUndefined()
+      expect((await exec('gh', ['pr', 'view'], { cwd: dir })).stdout).toBe('ok\n')
+      await setup.blockCommands(['personal-gh'])
+      expect((await exec('gh', ['pr', 'list'], { cwd: dir })).stdout).toBe('ok\n')
+      setup.restore()
+      expect(stop).toHaveBeenCalledOnce()
+      expect(existsSync(folder)).toBe(false)
+      expect(process.env).toMatchObject({ GH_CONFIG_DIR: '/operator', GH_DEBUG: 'api', GH_TOKEN: 'personal' })
+    } finally {
+      setup.restore()
+      resolved.mockRestore()
+      vi.unstubAllEnvs()
+    }
+  })
+  it('uses an isolated gh configuration, redacts token output, and refuses auth and merging', async () => {
+    const { deployment, gh, token, grant, lifetime } = await fixture(`
+      [ "$GH_CONFIG_DIR" != "/operator" ] && [ "$GH_HOST" = github.com ] && [ "$GH_REPO" = acme/widgets ] || exit 2
+      [ -z "$GH_DEBUG$GH_ENTERPRISE_TOKEN$DSH_GITHUB_APP_SECRETS_FILE" ] || exit 3
+      echo "$GH_TOKEN" "$@"; echo "$GH_TOKEN" >&2`)
+    const directory = dirname(worker.script)
+    expect(statSync(directory).mode & 0o777).toBe(0o700)
+    expect(statSync(join(directory, 'gh.sock')).mode & 0o777).toBe(0o600)
+    const response = await gh('pr', 'view')
+    expect(response.stdout).toBe('[redacted] pr view\n')
+    expect(response.stderr).toBe('[redacted]\n')
+    await gh('pr', 'create')
+    await gh('api', 'repos/acme/widgets/issues/2/comments', '-f', 'body=ok')
+    await gh('api', '--method', 'POST', 'repos/acme/widgets/pulls')
+    await gh('api', 'repos/acme/widgets/pulls', '-XGET', '-f', 'state=open')
+    for (const args of [['auth', 'token'], ['auth', 'login'], ['pr', 'merge'], ['-R', 'acme/widgets', 'pr', 'merge'],
+      ['api', 'repos/acme/widgets/pulls/3/merge', '-XPUT'], ['api', '--hostname', 'other.example', 'user']]) {
+      await expect(gh(...args)).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('unavailable') })
+    }
+    expect(token.mock.calls.flat()).toEqual(['read', 'worker', 'comment', 'worker', 'read'])
+    for (const path of [worker.script, workerGitConfig(dir), join(workerBin(dir), 'gh')]) {
+      expect(readFileSync(path, 'utf8')).not.toContain('private-')
+    }
+    await expect(writeEnvironment(deployment, [])).rejects.toThrow('credential service unavailable')
+    grant.abort()
+    await expect(gh('pr', 'view')).rejects.toMatchObject({ code: 1, stdout: '' })
+    lifetime.abort()
+    expect(existsSync(directory)).toBe(false)
+    await expect(gh('pr', 'view')).rejects.toMatchObject({ code: 1, stdout: '' })
+  })
+  it('refreshes a rejected read once and avoids replaying writes or leaking host errors', async () => {
+    const { gh, token, invalidate } = await fixture(`
+      if [ "$GH_TOKEN" = "new" ]; then echo OK; exit; fi
+      echo "gh: Bad credentials (HTTP 401)" >&2
+      exit 1`)
+    token.mockResolvedValueOnce('old').mockResolvedValueOnce('new')
+    expect((await gh('api', 'repos/acme/widgets')).stdout).toBe('OK\n')
+    expect(invalidate).toHaveBeenCalledWith('read', 'old')
+    await expect(gh('api', 'repos/acme/widgets')).rejects.toMatchObject({ code: 1 })
+    expect(token).toHaveBeenCalledTimes(4)
+    await expect(gh('pr', 'create')).rejects.toMatchObject({ code: 1 })
+    expect(token).toHaveBeenCalledTimes(5)
+    expect(invalidate).toHaveBeenLastCalledWith('worker', 'private-worker')
+    token.mockRejectedValueOnce(new Error('confidential host diagnostic'))
+    await expect(gh('pr', 'view')).rejects.toMatchObject({ code: 1, stdout: '', stderr: expect.not.stringContaining('confidential') })
+  })
+  it('requests PR write access for the review resolution mutation and read access for GraphQL queries', async () => {
+    const { gh, token } = await fixture('echo ok')
+    await gh('api', 'graphql', '-f', 'query=query { viewer { login } }')
+    await gh('api', 'graphql', '-f', 'query=mutation Resolve($id: ID!) {\n resolveReviewThread(input: {threadId: $id}) { clientMutationId } }', '-f', 'id=thread')
+    expect(token.mock.calls.flat()).toEqual(['read', 'worker'])
+  })
+  it('serves the bound HTTPS path only and invalidates Git rejections without storing credentials', async () => {
+    const { deployment, credential, token, invalidate, lifetime } = await fixture('exit 99')
+    await verifyEnvironment(deployment, subprocess(workerGitConfig(dir)), lifetime.signal, worker)
+    const input = 'protocol=https\nhost=github.com\npath=acme/widgets.git'
+    for (const path of [input, input.replace('widgets.git', 'Widgets')]) {
+      expect((await credential(path)).stdout).toContain('username=x-access-token\npassword=private-git')
+    }
+    for (const path of [input.replace('https', 'http'), input.replace('widgets', 'other'), input.replace('github.com', 'example.org'),
+      input + '\nusername=operator', 'protocol=https\nhost=github.com']) await expect(credential(path)).rejects.toThrow()
+    const approved = input + '\nusername=x-access-token\npassword=private-git'
+    await credential(approved, 'approve')
+    expect(invalidate).not.toHaveBeenCalled()
+    await credential(approved, 'reject')
+    expect(invalidate).toHaveBeenCalledWith('git', 'private-git')
+    expect(token.mock.calls.flat()).toEqual(['git', 'git'])
+    expect(existsSync(join(dir, '.git-credentials'))).toBe(false)
   })
 })

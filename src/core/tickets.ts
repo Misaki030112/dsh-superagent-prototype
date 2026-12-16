@@ -88,16 +88,32 @@ export class Tickets extends EnginePart {
       this.end(ticket.id, 'executor', done.outcome, resumed ? this.now() : done.at)
     }
   }
-  /**
-   * How a ticket that follows Threads is done with them: once no Thread it opened (`own`) is still open, or, when it opened none,
-   * once every one it follows closed. It ends as the latest close among those Threads did; undefined while it is not done.
-   */
-  followsDone(ticket: Ticket): Follow['closed'] {
+  /** A ticket waits for the Threads it opened, or all followed Threads when it opened none. */
+  private counted(ticket: Ticket): Follow[] {
     const follows = ticket.follows ?? []
     const own = follows.filter(item => item.own)
-    const counted = own.length ? own : follows
+    return own.length ? own : follows
+  }
+  /** Use an observed close only once all the counted Threads have actually closed. */
+  followsDone(ticket: Ticket): Follow['closed'] {
+    const counted = this.counted(ticket)
     if (!counted.length || counted.some(item => !item.closed)) return undefined
     return counted.map(item => item.closed!).sort((a, b) => a.at.localeCompare(b.at)).at(-1)
+  }
+  /** Delivery can complete without a close event. Keep all bindings and never infer a merge. */
+  readyOutcome(ticket: Ticket): TicketOutcome | undefined {
+    if (!ticket.follows?.length) return 'completed'
+    const done = this.followsDone(ticket)
+    if (done) return done.outcome
+    const wait = this.options.waitForThread
+    if (wait && !this.counted(ticket).some(item => !item.closed && wait(item.thread))) return 'completed'
+  }
+  /** A live settings change may release a ready ticket. A newer Input supersedes that report. */
+  readyForCompletion(ticket: Ticket): boolean {
+    const assignment = latestAssignment(ticket)
+    if (assignment?.report?.state !== 'ready' || !ticket.follows?.length || ticket.attention || ticket.delivery || ticket.undelivered.length) return false
+    if (assignment.deliveredAt && assignment.deliveredAt >= assignment.report.at) return false
+    return this.readyOutcome(ticket) === 'completed'
   }
   /**
    * The Trigger to attach to a ticket, once the ticket may take it.

@@ -3,10 +3,14 @@
 import { act } from 'react'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { zh } from '../src/client/locales.ts'
+import { githubKind } from '../src/sources/github.ts'
+import type { GithubApp } from '../src/sources/github-app.ts'
+import { testDeployment } from './fixtures/deployment.ts'
 import { usePanel, mount, remount, settle, all, find, tab, click, type, text, field, at } from './fixtures/panel.tsx'
 import { server, problemOf, droppedReply } from './fixtures/panel-server.ts'
 
 usePanel()
+const repositoryLabel = githubKind.fields.find(spec => spec.key === 'repository')!.label.zh
 it('saves the selected WeCom group name and opens its received messages independently of Ticket subscriptions', async () => {
   server.settings.sources.wecom = { enabled: true, config: { allGroups: true, rooms: [] } }
   server.joined = { 'R:123': '研发讨论' }
@@ -99,7 +103,7 @@ it('renders each Source\'s settings from its kind\'s fields and saves one Source
       directMessages: false } } } })
   expect(server.settings.sources.feishu!.config).toMatchObject({ directMessages: false })
   const github = all('.dt-card')[1]!
-  await click('运行来源：GitHub')
+  await click(zh.githubEvents)
   server.revisions['source:github'] = 5
   await act(async () => { github.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) }); await settle()
   // Another save changed nothing this draft changed, so the draft moves onto the newer revision and saves from there.
@@ -109,21 +113,59 @@ it('renders each Source\'s settings from its kind\'s fields and saves one Source
   expect(server.revisions['source:github']).toBe(6)
 })
 
+it('keeps a verified GitHub identity on the status page while event intake is off', async () => {
+  server.settings.sources.github!.enabled = false
+  await mount()
+  await click(zh['tab.source'])
+  const github = all('.dt-form > .dt-list > .dt-row')[1]!
+  expect(github.querySelector('.dt-status-text')?.textContent).toBe(zh.githubEventsOff)
+  expect(github.textContent).toContain('acme/widgets · @agent-bot')
+})
+
+it('keeps the repository and CLI editable while event intake is off and retains the event settings', async () => {
+  at({ page: 'settings', query: { group: 'source' } })
+  await mount()
+  const github = document.querySelector('#dt-source-github')!
+  expect([...github.querySelectorAll('h3')].map(item => item.textContent)).toEqual([zh.githubIdentity, zh.githubEvents])
+  expect(github.querySelector('.dt-card-head [role="switch"]')).toBeNull()
+  expect(github.textContent).toContain(zh.githubEventsCli)
+  const advanced = [...github.querySelectorAll<HTMLElement>('[data-disclosure-row]')].find(row => row.textContent?.includes(zh.advanced))!
+  await click(advanced)
+  await type(field<HTMLInputElement>('轮询间隔 / 秒'), '240')
+  await click('接收仓库里的评论')
+  await click(zh.githubEvents)
+  expect(github.querySelectorAll('[role="switch"]')).toHaveLength(1)
+  expect(github.textContent).toContain(zh.githubEventsDisabled)
+  expect(github.textContent).not.toContain(zh.advanced)
+  expect(github.textContent).toContain('当前账号 @agent-bot')
+  expect(field<HTMLInputElement>('智能体的 GitHub CLI').matches(':disabled')).toBe(false)
+  expect(field<HTMLInputElement>(repositoryLabel).matches(':disabled')).toBe(false)
+  expect(github.textContent).not.toContain('保存会重启')
+  await click(zh.githubEvents)
+  expect(github.querySelectorAll('[role="switch"]')).toHaveLength(5)
+  expect(find('接收仓库里的评论').getAttribute('aria-checked')).toBe('true')
+  expect(field<HTMLInputElement>('轮询间隔 / 秒').value).toBe('240')
+  await click(zh.githubEvents)
+  await click(zh.save)
+  expect(server.settings.sources.github).toMatchObject({ enabled: false, config: {
+    repository: 'acme/widgets', cli: 'gh-agent', observeComments: true, pollSeconds: 240 } })
+})
+
 it('shows the account each CLI signs in as, and keeps a saved CLI on screen while dsh-superagent restarts', async () => {
   await mount()
   await click(tab(zh['tab.settings']))
   const github = all('.dt-card')[1]!
   expect(github.textContent).toContain('当前账号 @agent-bot')
   const labels = () => [...github.querySelectorAll('label')].map(label => label.textContent)
-  expect(labels()).toEqual(['监听的仓库', '智能体的 GitHub CLI'])
-  expect(field<HTMLInputElement>('监听的仓库').value).toBe('acme/widgets')
+  expect(labels()).toEqual([repositoryLabel, '认证方式', '智能体的 GitHub CLI'])
+  expect(field<HTMLInputElement>(repositoryLabel).value).toBe('acme/widgets')
   // A fact describes the saved value, so an edited CLI shows none until it is saved.
   await type(field<HTMLInputElement>('智能体的 GitHub CLI'), 'gh-other')
   expect(github.textContent).not.toContain('当前账号 @agent-bot')
   await click(zh.discard)
   expect(github.textContent).toContain('当前账号 @agent-bot')
   await click([...github.querySelectorAll<HTMLElement>('[data-disclosure-row]')].find(row => row.textContent?.includes('高级'))!)
-  expect(labels()).toEqual(['监听的仓库', '智能体的 GitHub CLI', '轮询间隔 / 秒', '连续失败几次后报告异常'])
+  expect(labels()).toEqual([repositoryLabel, '认证方式', '智能体的 GitHub CLI', '轮询间隔 / 秒', '连续失败几次后报告异常'])
   expect(all('.dt-card')[0]!.textContent).toContain('当前机器人 Widgets Bot')
   await type(field<HTMLInputElement>('智能体的 GitHub CLI'), '/opt/bin/gh-agent')
   expect(github.textContent).toContain('保存会重启 dsh-superagent：2 个进行中的派工会中断，并带恢复说明重新开始。')
@@ -134,6 +176,105 @@ it('shows the account each CLI signs in as, and keeps a saved CLI on screen whil
   expect(field<HTMLInputElement>('智能体的 GitHub CLI').value).toBe('/opt/bin/gh-agent')
   expect(field('智能体的 GitHub CLI').matches(':disabled')).toBe(true)
   expect(sessionStorage.getItem('dsh-superagent/draft/master/source:github')).toBeNull()
+})
+
+it('defaults a new binding to App mode and saves the named connection without a CLI identity', async () => {
+  delete server.settings.sources.github
+  at({ page: 'settings', query: { group: 'source' } })
+  await mount()
+  expect(tab('GitHub App').getAttribute('aria-selected')).toBe('true')
+  expect(find(zh.githubEvents).getAttribute('aria-checked')).toBe('false')
+  expect(text()).toContain(zh.githubEventsDisabled)
+  expect(text()).not.toContain(zh.githubEventsApp)
+  await click(zh.githubEvents)
+  expect(text()).toContain(zh.githubEventsApp)
+  await click(zh.githubEvents)
+  expect(document.querySelector('#dt-source-github')!.textContent).not.toContain(zh.advanced)
+  expect(() => field('智能体的 GitHub CLI')).toThrow()
+  const connection = field<HTMLInputElement>('App 连接名')
+  expect(connection.required).toBe(true)
+  expect(connection.checkValidity()).toBe(false)
+  await type(connection, '../credentials')
+  expect(connection.checkValidity()).toBe(false)
+  await type(field<HTMLInputElement>(repositoryLabel), 'acme/widgets')
+  await type(connection, 'team-app')
+  expect(connection.checkValidity()).toBe(true)
+  await click(zh.save)
+  expect(server.settings.sources.github).toMatchObject({ enabled: false,
+    config: { repository: 'acme/widgets', cli: '', auth: { mode: 'app', connection: 'team-app' } } })
+})
+
+it('hides legacy polling controls in App mode and restores CLI edits when switching back', async () => {
+  at({ page: 'settings', query: { group: 'source' } })
+  await mount()
+  const github = document.querySelector('#dt-source-github')!
+  await click([...github.querySelectorAll<HTMLElement>('[data-disclosure-row]')].find(row => row.textContent?.includes(zh.advanced))!)
+  await type(field<HTMLInputElement>('轮询间隔 / 秒'), '240')
+  await type(field<HTMLInputElement>('连续失败几次后报告异常'), '6')
+  await click(tab('GitHub App'))
+  expect(github.textContent).not.toContain(zh.advanced)
+  expect(github.textContent).not.toContain('轮询间隔 / 秒')
+  expect(github.textContent).not.toContain('连续失败几次后报告异常')
+  await click(tab('原有 CLI'))
+  expect(field<HTMLInputElement>('轮询间隔 / 秒').value).toBe('240')
+  expect(field<HTMLInputElement>('连续失败几次后报告异常').value).toBe('6')
+})
+
+it('switches from a legacy CLI to a named App connection while keeping observation settings', async () => {
+  server.settings.sources.github!.config.observeCi = true
+  at({ page: 'settings', query: { group: 'source' } })
+  await mount()
+  expect(tab('原有 CLI').getAttribute('aria-selected')).toBe('true')
+  await click(tab('GitHub App'))
+  expect(text()).not.toContain('当前账号 @agent-bot')
+  await type(field<HTMLInputElement>('App 连接名'), 'team-app')
+  await click(tab('原有 CLI'))
+  expect(field<HTMLInputElement>('智能体的 GitHub CLI').value).toBe('gh-agent')
+  await click(tab('GitHub App'))
+  expect(field<HTMLInputElement>('App 连接名').value).toBe('team-app')
+  expect(text()).toContain('2 个进行中的派工会中断')
+  await click(zh.save)
+  expect(server.requests.find(request => request.path === 'settings/source:github')).toMatchObject({ method: 'PUT', body: {
+    value: { enabled: true, config: { repository: 'acme/widgets', cli: '', auth: { mode: 'app', connection: 'team-app' }, observeCi: true } } } })
+  expect(server.settings.sources.github!.config).not.toHaveProperty('authMode')
+})
+
+it('shows verified App facts only for the saved binding and drops auth on an explicit switch back to CLI', async () => {
+  const auth = { mode: 'app', connection: 'team-app' }
+  server.settings.sources.github = { enabled: true, config: { repository: 'acme/widgets', auth } }
+  const app: GithubApp = { account: 'acme', installationId: 12, repositoryId: 34, botId: 56, appId: 78, botSlug: 'web-helper',
+    permissions: { pull_requests: 'write', issues: 'read' }, signal: new AbortController().signal,
+    token: vi.fn(), invalidate: vi.fn(), updatePermissions: vi.fn(), recheck: vi.fn(), stop: vi.fn() }
+  const deployment = testDeployment({ github: { ...testDeployment().github, app, login: 'web-helper[bot]' } })
+  const facts = githubKind.facts!(deployment)
+  const spy = vi.spyOn(githubKind, 'facts').mockReturnValue(facts)
+  onTestFinished(() => { spy.mockRestore() })
+  at({ page: 'settings', query: { group: 'source' } })
+  await mount()
+  for (const fact of ['@web-helper[bot] · 56', 'acme · 12', 'acme/widgets · 34', 'issues read', 'pull_requests write']) {
+    expect(text()).toContain(fact)
+  }
+  await click(zh.githubEvents)
+  expect(text()).toContain('@web-helper[bot] · 56')
+  expect(text()).toContain(zh.githubEventsDisabled)
+  expect(text()).not.toContain('2 个进行中的派工会中断')
+  await click(zh.githubEvents)
+  const connection = field<HTMLInputElement>('App 连接名')
+  expect(connection.value).toBe('team-app')
+  await type(connection, 'other-app')
+  expect(text()).not.toContain('pull_requests write')
+  expect(text()).toContain('2 个进行中的派工会中断')
+  await click(zh.discard)
+  expect(text()).toContain('pull_requests write')
+  await type(field<HTMLInputElement>(repositoryLabel), 'acme/other')
+  expect(text()).not.toContain('@web-helper[bot]')
+  await click(zh.discard)
+  await click(tab('原有 CLI'))
+  expect(text()).not.toContain('pull_requests write')
+  await type(field<HTMLInputElement>('智能体的 GitHub CLI'), 'gh-wrapper')
+  await click(zh.save)
+  expect(server.settings.sources.github.config.cli).toBe('gh-wrapper')
+  expect(server.settings.sources.github.config).not.toHaveProperty('auth')
 })
 
 it('points a setup problem at the settings that fix it', async () => {

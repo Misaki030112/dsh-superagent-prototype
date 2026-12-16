@@ -17,7 +17,7 @@ export interface Variable { key: string; value: string; description: Localized; 
 
 export const executionRoot = (settings: Settings, stateDir: string): string => settings.executor.directory || join(stateDir, 'work')
 
-/** Lists all declared variables grouped by owner; `enabled` is false for Sources that are currently switched off. */
+/** A group's `enabled` flag describes available execution variables, independently of event intake. */
 export function declaredVariables(sources: SourceRegistry, settings?: Settings): { owner: string; enabled: boolean; variables: readonly VariableSpec[] }[] {
   const on = new Set(sources.environments(settings).map(item => item.kind.kind))
   return [{ owner: 'executor', enabled: true, variables: EXECUTOR_VARIABLES },

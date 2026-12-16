@@ -1,5 +1,6 @@
 /** Source status view (health, filtered Triggers, dropped replies) and Source settings cards. */
 import { useEffect, useState } from 'react'
+import type { GithubConfig } from '../sources/github.ts'
 import type { FieldSpec } from '../sources/kind.ts'
 import { usePoll, type DroppedReply, type SourceStatusRow, type SourceView } from './api.ts'
 import { DisclosureRow, Dot, Icon, InfoTip, Switch, Tag } from './controls.tsx'
@@ -11,6 +12,16 @@ import { ConfigHistory, Fields, SourceField, useBlockDraft, useSettings } from '
 import { actorName, healthText, localized, readableMarkers, reasonLabel, valueLabel, when } from './text.ts'
 import { CheckSetupButton, Hint, LabelValue, LoadState, SetupMessage, StatusHead, When } from './widgets.tsx'
 
+// Keep both inputs in the draft when the operator toggles modes. Only the selected identity goes to setup.
+function githubDraft(value: SourceView['value']): SourceView['value'] {
+  const { auth, cli } = value.config as GithubConfig
+  return { ...value, config: { ...value.config, authMode: auth || !cli ? 'app' : 'cli', auth: auth?.connection ?? '' } }
+}
+function githubValue(value: SourceView['value']): SourceView['value'] {
+  const { authMode, auth, ...config } = value.config
+  return { ...value, config: authMode === 'app' ? { ...config, cli: '', auth: { mode: 'app', connection: auth } } : config }
+}
+
 function SourceCard({ source }: { source: SourceView }) {
   const { t, call, navigate } = usePanel()
   const { running } = usePanelData()
@@ -18,20 +29,33 @@ function SourceCard({ source }: { source: SourceView }) {
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const refreshLabels = async () => { const { added } = await call('POST sources/:id/labels',
     { id: source.id }); await reload(); return added }
-  const draft = useBlockDraft(`source:${source.id}`, source.value, source.revision)
-  const value = draft.value
-  const { problem, value: saved } = source
+  const github = source.kind === 'github'
+  const saved = github ? githubDraft(source.value) : source.value
+  const draft = useBlockDraft(`source:${source.id}`, saved, source.revision, github ? githubValue : undefined)
+  const { value } = draft
+  const { problem } = source
+  const app = value.config.authMode === 'app'
   const changed = (key: string) => String(value.config[key] ?? '') !== String(saved.config[key] ?? '')
   // Saving a modified setup-sensitive field restarts dsh-superagent, interrupting running Assignments.
-  const restarts = draft.dirty && source.restarts.some(changed)
+  const restarts = (github && changed('authMode')) || source.restarts.some(changed)
   const description = localized(t, source.description)
-  // Hide derived facts for unsaved field edits until the new value is saved.
-  const field = (spec: FieldSpec) => <SourceField key={spec.key} field={spec} value={value.config[spec.key]} saved={saved.config[spec.key]}
-    labels={source.labels} openMessages={source.kind === 'wecom' && spec.key === 'rooms'
-      ? id => navigate({ page: 'trigger', id: `wecom:${id}` }) : undefined}
-    refreshLabels={refreshLabels} fact={spec.type === 'fact' || !changed(spec.key) ? source.facts[spec.key] : undefined}
-    onChange={next => draft.edit({ ...value, config: { ...value.config, [spec.key]: next } })} />
-  const advanced = source.fields.filter(spec => spec.advanced)
+  // Hide facts when the selected connection or repository differs from the verified deployment.
+  const field = (spec: FieldSpec) => {
+    if (github) {
+      if ((spec.key === 'cli' && app) || (spec.key === 'auth' && !app)) return null
+      if (spec.type === 'fact' && (!app || restarts || !source.facts[spec.key])) return null
+    }
+    return <SourceField key={spec.key} field={spec} value={value.config[spec.key]} saved={saved.config[spec.key]}
+      labels={source.labels} openMessages={source.kind === 'wecom' && spec.key === 'rooms'
+        ? id => navigate({ page: 'trigger', id: `wecom:${id}` }) : undefined}
+      refreshLabels={refreshLabels} fact={spec.type === 'fact' || !changed(spec.key) ? source.facts[spec.key] : undefined}
+      onChange={next => draft.edit({ ...value, config: { ...value.config, [spec.key]: next } })} />
+  }
+  const standard = source.fields.filter(spec => !spec.advanced)
+  const advanced = source.fields.filter(spec => spec.advanced
+    && !(github && app && (spec.key === 'pollSeconds' || spec.key === 'failuresBeforeError')))
+  const receive = <Switch checked={value.enabled} onChange={enabled => draft.edit({ ...value, enabled })}
+    label={github ? t('githubEvents') : t('sourceEnable', { name: localized(t, source.title) })} />
   return <form id={`dt-source-${source.id}`} className="dt-card" onSubmit={event => { void draft.submit(event) }}>
     <Fields disabled={draft.busy}>
       <div className="dt-card-head">
@@ -41,20 +65,29 @@ function SourceCard({ source }: { source: SourceView }) {
             {!source.installed && <Tag tone="warning">{t('sourceNotInstalled')}</Tag>}
           </div>
         </div>
-        {source.installed && <Switch checked={value.enabled} onChange={enabled => draft.edit({ ...value, enabled })}
-          label={t('sourceEnable', { name: localized(t, source.title) })} />}
+        {source.installed && !github && receive}
       </div>
       {problem && <div className="dt-row-buttons">
         <p className="dt-error" role="status"><SetupMessage problem={problem} lead /></p><CheckSetupButton />
       </div>}
       {!source.installed && <Hint>{t('sourceNotInstalledHint')}</Hint>}
-      {source.installed && source.fields.filter(spec => !spec.advanced).map(field)}
-      {source.installed && advanced.length > 0 && <DisclosureRow icon={<Icon name="settings" />} title={t('advanced')} open={advancedOpen}
+      {source.installed && (github ? <>
+        <section className="dt-section">
+          <h3 className="dt-section-title">{t('githubIdentity')}</h3>
+          {standard.filter(spec => !spec.key.startsWith('observe')).map(field)}
+        </section>
+        <section className="dt-section dt-github-events">
+          <div className="dt-subhead"><h3 className="dt-section-title">{t('githubEvents')}</h3>{receive}</div>
+          <Hint>{t(!value.enabled ? 'githubEventsDisabled' : app ? 'githubEventsApp' : 'githubEventsCli')}</Hint>
+          {value.enabled && standard.filter(spec => spec.key.startsWith('observe')).map(field)}
+        </section>
+      </> : standard.map(field))}
+      {source.installed && (!github || value.enabled) && advanced.length > 0 && <DisclosureRow icon={<Icon name="settings" />} title={t('advanced')} open={advancedOpen}
         onToggle={() => setAdvancedOpen(!advancedOpen)}>
         <div className="dt-disclosure-body">{advanced.map(field)}</div>
       </DisclosureRow>}
     </Fields>
-    <SaveBar {...draft} status={restarts && running > 0 ? t('restartInterrupts', { count: running }) : undefined}
+    <SaveBar {...draft} status={draft.dirty && restarts && running > 0 ? t('restartInterrupts', { count: running }) : undefined}
       onDiscard={draft.discard} />
   </form>
 }
@@ -98,7 +131,10 @@ function SourceRow({ source }: { source: SourceStatusRow }) {
   const { setup } = usePanelData()
   const [filteredOpen, setFilteredOpen] = useState(false)
   const { problem, dropped } = source
-  const { dot, label: state } = sourceMark(t, source.state)
+  const { dot, label } = sourceMark(t, source.state)
+  const github = source.id === 'github'
+  const state = github && source.state === 'off' ? t('githubEventsOff') : label
+  const identity = github && !problem && setup?.accounts
   const { received, filtered, lastAt } = source.stats
   // Omit healthy parts and suppress per-part notes when a setup problem already explains why the Source is stopped.
   const notes = source.enabled && !problem && !setup?.problem ? source.health.filter(item => item.state === 'error'
@@ -108,6 +144,9 @@ function SourceRow({ source }: { source: SourceStatusRow }) {
     <div className="dt-row-main">
       <div className="dt-row-title"><span className="dt-row-name">{localized(t, source.title)}</span><span className="dt-status-text"
         data-state={dot}>{state}</span></div>
+      {identity && <div className="dt-row-meta">
+        <span>{t('githubIdentity')}</span><span className="dt-mono">{identity.repository} · @{identity.agent}</span>
+      </div>}
       <div className="dt-row-meta">
         {received > 0 && <LabelValue label={t('sourceReceivedLabel')}
           value={received} />}{filtered > 0 && <LabelValue label={t('sourceFilteredLabel')} value={filtered} />}

@@ -76,6 +76,8 @@ The admission table is part of the Policy version. Weakening a cell does not imm
 
 ### Bots and automated reviewers
 
+With GitHub event intake enabled in App mode, a human can address the agent with `@<app-slug>` in an Issue or pull request comment. The author keeps their GitHub login for the allowed-list check. The Source ignores its own Bot's messages.
+
 The host recognizes GitHub Apps, logins ending in `[bot]`, and Feishu bots as bots. A Source can list bots such as `dependabot[bot]` whose messages may become inferred candidates. They must either address the agent or post in a scope that receives every message. They cannot make explicit requests or stop Tickets.
 
 An automated reviewer using an ordinary account counts as a person to the host. Its comments reach subscribed Tickets and generate follow-up notices. Team prompt text must identify such accounts as automated reviewers.
@@ -118,7 +120,7 @@ Unaffected Tickets receive no notice. The change does not immediately revoke liv
 
 Source configuration is separate from Policy. It controls what enters the system: which chats are read and whether a scope receives all messages or only mentions. A Mandate records its Source and receiving scope. Resuming needs the Source to still listen to the Thread, but does not require it to still receive every message there.
 
-Replies wait while their Source is off. They are dropped if the Source no longer listens to their destination.
+The GitHub event switch controls incoming events only. Authorized GitHub replies still use the configured identity when event intake is off. For other Sources, replies wait while their Source is off and are dropped if the Source no longer listens to their destination.
 
 A condition on what the Executor may do with its own result, such as when it may merge, does not decide who may authorize work. It is part of the agent's instructions, not of the Policy.
 

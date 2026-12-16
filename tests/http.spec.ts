@@ -25,6 +25,32 @@ function serve(runtime: Partial<Record<keyof HttpHost, unknown>>, host = '127.0.
   }
 }
 
+it('reads only the ticket’s linked PRs, even with intake off, without changing ended tickets or processing events', async () => {
+  const ticket = { id: 'done', ended: { at: '2026-09-23T00:00:00Z', outcome: 'closed' },
+    follows: ['github:42', 'github:43', 'github:44', 'github:45', 'github:42', 'github:ci:main', 'feishu:oc_x']
+      .map(thread => ({ thread, own: true, closed: { at: '2026-09-23T00:00:00Z', outcome: 'closed' } })) }
+  const before = structuredClone(ticket)
+  const reads: string[] = []
+  const store = { settings: () => ({ sources: { github: { enabled: false } } }),
+    tickets: { get: (id: string) => id === 'done' ? ticket : id === 'other' ? { id } : undefined } }
+  const commands = { api: async (schema: z.ZodType, path: string) => {
+    reads.push(path)
+    const number = Number(path.split('/')[1])
+    if (number === 45) throw new Error('private CLI diagnostics')
+    return schema.parse({ number, state: number === 42 ? 'open' : 'closed', merged: number === 43, body: 'private' })
+  } }
+  const call = serve({ store, commands, configured: () => true })
+  expect(await call('GET', 'tickets/missing/pulls')).toMatchObject({ status: 404 })
+  expect(await call('GET', 'tickets/other/pulls')).toMatchObject({ status: 200, body: { pulls: [] } })
+  expect(await serve({ store, commands, configured: () => false })('GET', 'tickets/done/pulls')).toMatchObject({ status: 400 })
+  expect(reads).toEqual([])
+  expect(await call('GET', 'tickets/done/pulls?number=999')).toEqual({ status: 200, body: { checkedAt: expect.any(String),
+    pulls: [{ number: 42, state: 'open' }, { number: 43, state: 'merged' }, { number: 44, state: 'closed' },
+      { number: 45, state: 'unavailable' }] } })
+  expect(reads).toEqual(['pulls/42', 'pulls/43', 'pulls/44', 'pulls/45'])
+  expect(ticket).toEqual(before)
+})
+
 it('answers each kind of failure with its own status', async () => {
   const saves: unknown[] = []
   const call = serve({

@@ -20,7 +20,9 @@ function fieldChanges(id: string, fields: readonly FieldSpec[], a: Record<string
   const changes: SettingsChange[] = []
   const at = { source: id, ...part ? { part } : {} }
   for (const field of fields) {
-    const from = a[field.key], to = b[field.key]
+    const display = (value: unknown) => id === 'github' && field.key === 'auth' && value && typeof value === 'object'
+      && 'connection' in value ? value.connection : value
+    const from = display(a[field.key]), to = display(b[field.key])
     if (same(from, to)) continue
     if (field.type === 'rows') {
       const rowKey = field.columns[0]!.key
@@ -40,7 +42,9 @@ function fieldChanges(id: string, fields: readonly FieldSpec[], a: Record<string
 function sourceChanges(id: string, before: SourceSettings | undefined, after: SourceSettings | undefined, sources: SourceRegistry): SettingsChange[] {
   const kind = sources.kind(id)
   const changes: SettingsChange[] = []
-  if ((before?.enabled ?? true) !== (after?.enabled ?? true)) changes.push({ code: after?.enabled === false ? 'sourceDisabled' : 'sourceEnabled', source: id })
+  const initial = kind?.defaultEnabled ?? true
+  const enabled = after?.enabled ?? initial
+  if ((before?.enabled ?? initial) !== enabled) changes.push({ code: enabled ? 'sourceEnabled' : 'sourceDisabled', source: id })
   const fill = (value: SourceSettings | undefined) => kind ? kind.schema.parse(value?.config ?? {}) : value?.config ?? {}
   return [...changes, ...fieldChanges(id, kind?.fields ?? [], fill(before), fill(after))]
 }

@@ -350,6 +350,32 @@ it('records worker reports, binds the task PR, ends the ticket on ready without 
   expect(notice ?? runtime.store.replyStatus(key('pr-terminal', '42', 'feishu', JSON.stringify({ chatId: CHAT, messageId: 'om_1' }), 'merged'))).toBeTruthy()
 })
 
+it.each(['before', 'after'])('completes an IM ticket when GitHub intake goes off %s the ready report, retaining its PR', async when => {
+  const { ticket, sessionId } = await acceptedTicket()
+  const { settings, store } = runtime
+  const disable = async () => {
+    const block = 'source:github'
+    const config = store.settings().sources.github!.config
+    await expect(settings.save(block, { enabled: false, config }, store.blockRevision(block), 'panel'))
+      .resolves.toMatchObject({ restarting: false })
+    await runtime.idle()
+  }
+  if (when === 'before') await disable()
+  await runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'PR open', pr_number: 42 })
+  expect(store.tickets.get(ticket.id)?.ended).toBeUndefined()
+  await runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Ready for review' })
+  if (when === 'after') {
+    expect(store.tickets.get(ticket.id)?.ended).toBeUndefined()
+    await disable()
+  }
+  const ended = store.tickets.get(ticket.id)!
+  expect(ended.ended?.outcome).toBe('completed')
+  expect(pullOf(ended)).toBe(42)
+  expect(store.threads.get('github:42')?.subscriptions).toContain(ticket.id)
+  expect(await runTool(runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'result', text: 'PR #42 已提交。' }))
+    .toEqual({ status: 'sent' })
+})
+
 it('lists each ticket with the Threads it subscribes to, as their Sources describe them', async () => {
   const { sessionId, ticket } = await acceptedTicket()
   await runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'pr open', pr_number: 42 })

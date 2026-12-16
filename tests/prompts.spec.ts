@@ -123,6 +123,27 @@ it('registers the built-in Source skills, Feishu only with a Feishu bot, before 
   })
 })
 
+it('applies App delivery rules to the worker and its preview even with saved CLI instructions and no GitHub variables', () => {
+  withStore(store => {
+    let app = true
+    const prompts = new Prompts(store, () => 100000, () => [], () => false, () => app)
+    const config = { ...defaultPrompts(), delivery: 'Use gh-merge for approved PRs.', overrides: { 'runtime/environment': { text: 'Host {variables}' } } }
+    const preview = prompts.preview(config)
+    const rules = promptFile('github-app')
+    expect(preview.worker).toBe(prompts.compose(config, 'worker'))
+    expect(preview.parts.worker.at(-1)).toMatchObject({ name: 'runtime/environment', text: 'Host \n\n' + rules })
+    expect(preview.worker.endsWith(rules)).toBe(true)
+    expect(preview.orchestrator).not.toContain(rules)
+    for (const phrase of ['Only people merge PRs', 'bypass a permission check', 'Do not edit, close', 'expected SHA',
+      'existing PR for that head', '--head "$branch" --base "$base"', 'GraphQL', '-f state=all', 'pulls" --method POST']) {
+      expect(rules).toContain(phrase)
+    }
+    app = false
+    expect(prompts.compose(config, 'worker')).toBe(composePrompt(config, 'worker', 'Host '))
+    expect(prompts.preview(config).worker).not.toContain(rules)
+  })
+})
+
 
 describe('overrides of built-in parts', () => {
   const settings = () => SettingsSchema.parse({})

@@ -68,26 +68,30 @@ The prepare command and Executor instructions receive the same execution variabl
 | --- | --- | --- |
 | `DSH_SUPERAGENT_DIR`, `DSH_SUPERAGENT_NAME`, `DSH_SUPERAGENT_TICKET` | Executor | The Ticket's directory, short name and id |
 | `DSH_SUPERAGENT_BLOCKED_COMMANDS` | Executor | Commands the Executor may not run |
-| `DSH_SUPERAGENT_GITHUB_REPOSITORY` | GitHub | The repository the Source watches, `owner/name` |
+| `DSH_SUPERAGENT_GITHUB_REPOSITORY` | GitHub | The bound repository, `owner/name`, even when GitHub event intake is off |
 | `DSH_SUPERAGENT_GITHUB_ACCOUNT`, `DSH_SUPERAGENT_GITHUB_COMMIT_EMAIL` | GitHub | The agent account and its commit email |
 | `DSH_SUPERAGENT_GITHUB_NUMBER`, `DSH_SUPERAGENT_GITHUB_PR_HEAD` | GitHub | The Issue or pull request that started the Ticket, and its head ref when it is a pull request |
 | `DSH_SUPERAGENT_FEISHU_BOT`, `DSH_SUPERAGENT_FEISHU_CHAT` | Feishu | The bot, and the chat that started the Ticket |
 
 Ticket-specific values come from its directory and originating Trigger. Other values come from the current deployment settings. Only the panel can change execution environment settings; text sent to the main Session cannot change the configured shell command.
 
-Workers reach GitHub through the agent account's `gh` and Feishu through the bot's `lark-cli`. Blocked commands fail when invoked by name.
+Workers reach GitHub through `gh` and git regardless of the **Receive GitHub events** setting. In App mode the host supplies short-lived installation tokens for the bound repository. Existing CLI deployments use the configured account. Workers reach Feishu through the bot's `lark-cli`. Blocked commands fail when invoked by name.
 
-These wrappers and directories establish defaults, not a security boundary. A worker can still execute a program by absolute path.
+A worker runs under the operator's OS account and can invoke a program by absolute path. It can perform any operation GitHub allows its current token, including writes outside a Ticket's branch if repository rules permit them.
 
 ## Merging
 
-Auto-merge is governed by the **Delivery requirements** prompt. The host has no merge-specific decision logic.
+In App mode a person merges every pull request. Leave the merge CLI unset and enforce required reviews and branch rules on GitHub. The host has no merge-specific decision logic.
+
+### Existing CLI deployments
+
+A team's **Delivery requirements** prompt can govern auto-merge for a CLI deployment.
 
 By default, the Executor never enables auto-merge as the agent account: GitHub attributes the merge to whoever enabled it. Delivery requirements must name another account's CLI for merging. Without one, people merge the pull request.
 
 The default instructions allow auto-merge only for a pull request opened for the Ticket, when it is ready, the required approvals cover the head commit, and additions plus deletions total fewer than 200 lines. Before pushing another revision, the Executor withdraws auto-merge.
 
-Reviews without a body, such as approvals, also arrive as Triggers and can wake an Executor waiting for review. These instructions govern the agent, not GitHub's merge rules. To enforce approvals, require them in branch protection and dismiss stale approvals. Omit the merge CLI or remove the auto-merge paragraph to require manual merging.
+With GitHub event intake enabled, reviews without a body, such as approvals, also arrive as Triggers and can wake an Executor waiting for review. These instructions govern the agent, not GitHub's merge rules. To enforce approvals, require them in branch protection and dismiss stale approvals. Omit the merge CLI or remove the auto-merge paragraph to require manual merging.
 
 ## How a Ticket ends
 
@@ -97,13 +101,17 @@ Reviews without a body, such as approvals, also arrive as Triggers and can wake 
 
 A Ticket follows the pull request it started from once its Executor reports it. It also follows each pull request opened from its branch once reported by the Executor or found by the GitHub Source. Reopened pull requests are followed again.
 
-The Ticket is done when none of the pull requests it opened remain open. If it opened none, all pull requests it follows must be closed. It then ends with the outcome of the last relevant close and keeps its Subscriptions, allowing a later human comment to resume it.
+**With GitHub events off**, a `ready` Report completes the Ticket without waiting for an open PR to merge. The PR and the binding remain intact. Completion records delivery of the work and makes no claim that the PR merged. A person can use **Refresh PR status** on the Ticket for a read-only snapshot.
+
+Turning off event intake also affects Tickets already awaiting review. On the next processing pass with processing unpaused, an eligible Ticket with a current `ready` Report completes. Newer Inputs, undelivered work or a need for attention prevent completion on that old Report. Use **Pause processing** for temporary maintenance.
+
+**With GitHub events on**, the Ticket is done when none of the pull requests it opened remain open. If it opened none, all pull requests it follows must be closed. It then ends with the outcome of the last relevant close and keeps its Subscriptions, allowing a later human comment to resume it.
 
 A close does not end the Ticket while resumed, retried or recovered work is unfinished. It also waits if the Executor acknowledged or answered a follow-up it owns but has not since made a non-progress Report or ended a turn after reading that message. A later `ready` Report ends the Ticket once the same pull-request completion rule is satisfied.
 
 Chat Channels receive one final notice about the pull-request outcome. GitHub already displays the outcome on the pull request itself. Removing a Ticket's Subscription to a pull request also stops it following that pull request.
 
-"Awaiting review" therefore means a `ready` Report with a pull request.
+"Awaiting review" means the Ticket reported `ready` and is still waiting for a pull request outcome.
 
 ### Follow-ups and context Threads
 
@@ -113,7 +121,9 @@ An Input counts as read after the Session takes it into a step and subsequently 
 
 Threads followed only for context still deliver messages, but do not give the Ticket ownership of human follow-ups or resume ended Tickets. Those messages can be assessed independently.
 
-Sources poll subscribed Threads while a live Ticket subscribes, and for two weeks after the later of the last Trigger and the subscribing Tickets' end. Afterwards, messages arrive only through ordinary intake: GitHub notifications or Feishu live events.
+GitHub App subscriptions route incoming webhook messages to Tickets. Subscribing to a Thread never starts a poll in App mode.
+
+The GitHub CLI and Feishu Sources poll subscribed Threads while a live Ticket subscribes, and for two weeks after the later of the last Trigger and the subscribing Tickets' end. Afterwards, messages arrive through ordinary intake such as GitHub user notifications or Feishu live events.
 
 ## Failure and recovery
 
@@ -161,7 +171,9 @@ Each kind of work reports an error among the overview's system problems only aft
 Relays to the main Session keep their order, and so do notices; a failed one holds back the later ones of its kind.
 ### Source failure
 
-The GitHub Source reads each Issue, pull request and Thread on its own: a failed read keeps its error on its Thread, is read again on the next poll, and counts towards an error of the Source, which it reports after three failed polls in a row by default; any successful poll resets the count.
+**GitHub App** persists signed deliveries before acknowledging them. If processing fails, the Source retries the stored delivery with backoff, including after a restart. It can read a pull request or CI status on demand while processing the event. Events that never reached the inbox require manual redelivery from the GitHub App’s **Recent deliveries** page.
+
+**GitHub CLI** reads each Issue, pull request and Thread independently. A failed read leaves an error on its Thread and retries on the next poll. By default, three consecutive failed polls raise a Source error. A successful poll resets the count.
 
 GitHub answers 404 also when the agent lost access to a private repository, so a 404 is retried.
 
@@ -171,7 +183,7 @@ Its read position stays where it was, so a later notification or a poll of its T
 
 The Feishu event consumer reports every failure, and polling of subscribed topics keeps each failure on its Thread.
 
-A malformed item in a GitHub list or a Feishu page is skipped, and the Source's state counts it.
+A malformed item in a GitHub CLI poll or a Feishu page is skipped, and the Source's state counts it.
 ### Channel failure
 
 Outgoing messages are stored and sent as stored work, retried with backoff from 5 seconds, doubling up to 300.

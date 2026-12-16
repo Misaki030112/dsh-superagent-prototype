@@ -11,8 +11,9 @@ function trigger(id: string, overrides: Partial<Trigger> = {}): Trigger {
 interface Hooks {
   emit?: (event: { type: string; data: Record<string, unknown> }) => void
   prepareTicket?: EngineOptions['prepareTicket']
+  waitForThread?: EngineOptions['waitForThread']
 }
-function harness(policyOverrides: Partial<Policy> = {}, { emit, prepareTicket }: Hooks = {}) {
+function harness(policyOverrides: Partial<Policy> = {}, { emit, prepareTicket, waitForThread }: Hooks = {}) {
   const repo = new MemoryRepositories()
   const outbox: OutboundMessage[] = []
   const withdrawn: string[] = []
@@ -41,6 +42,7 @@ function harness(policyOverrides: Partial<Policy> = {}, { emit, prepareTicket }:
     withdraw: id => { withdrawn.push(id) },
   }
   const engine = new Engine({ repo, scope, policy: () => policy, assessor, executor, outbox: queued,
+    ...waitForThread ? { waitForThread } : {},
     ...emit ? { emit } : {}, ...prepareTicket ? { prepareTicket } : {}, now: () => new Date(Date.UTC(2026, 8, 23, 0, 0, clock)).toISOString() })
   /** Simulate the executor starting queued assignments (unless `launch` is false) and delivering pending ticket inputs. */
   function settle({ launch = true } = {}) {
@@ -1050,6 +1052,58 @@ describe('replies', () => {
   })
 })
 describe('ticket commands', () => {
+  it.each([true, false])('keeps a PR link (own=%s) and completes delivery without inventing a close when its events are off', own => {
+    const h = harness({}, { waitForThread: thread => !thread.startsWith('gh:') })
+    const id = accepted(h).ticketId!
+    h.engine.bindThread(id, { source: 'gh', id: 'pr-9' }, own)
+    const ready = h.engine.report(id, { state: 'ready', summary: 'PR ready' })
+    expect(ready.ended).toMatchObject({ by: 'executor', outcome: 'completed' })
+    expect(ready.follows).toEqual([{ thread: 'gh:pr-9', own }])
+    expect(h.repo.threads.get('gh:pr-9')?.subscriptions).toEqual([id])
+    expect(h.engine.reply({ purpose: 'result', ticketId: id, text: 'PR ready' })).toMatchObject({ status: 'pending' })
+    h.tick(2); h.engine.receive(trigger('2')); h.pump()
+    expect(h.repo.tickets.get(id)?.ended).toBeUndefined()
+    expect(h.repo.tickets.get(id)?.assignments).toHaveLength(2)
+  })
+  it('completes only tickets waiting solely for disabled close events on the next unpaused pass', () => {
+    let enabled = true
+    const h = harness({}, { waitForThread: thread => enabled || !thread.startsWith('gh:') })
+    const make = (n: string) => {
+      const id = accepted(h, n, 't' + n).ticketId!
+      h.engine.bindThread(id, { source: 'gh', id: 'pr-' + n }, true)
+      return id
+    }
+    const waiting = make('1'), working = make('2'), question = make('3'), pending = make('4'), delivered = make('5')
+    const mixed = make('6'), merged = make('7'), blocked = make('8')
+    h.engine.bindThread(mixed, { source: 'chat', id: 'follow' }, true)
+    h.engine.threadClosed({ source: 'gh', id: 'pr-7' }, 'merged', '2026-09-23T00:00:00Z')
+    h.engine.report(question, { state: 'progress', summary: 'Needs input', question: 'Use the new spec?' })
+    h.engine.report(blocked, { state: 'blocked', summary: 'No permission' })
+    for (const id of [waiting, pending, delivered, mixed]) h.engine.report(id, { state: 'ready', summary: 'PR ready' })
+    h.tick(1)
+    h.engine.receive(trigger('9', { threads: [{ source: 'chat', id: 't5' }] })); h.settle()
+    h.engine.receive(trigger('10', { threads: [{ source: 'chat', id: 't4' }] }))
+    h.engine.evaluateDue()
+    expect(h.repo.tickets.get(waiting)?.ended).toBeUndefined()
+    h.setPaused(true)
+    enabled = false
+    h.engine.evaluateDue()
+    expect(h.repo.tickets.get(waiting)?.ended).toBeUndefined()
+    h.setPaused(false)
+    h.engine.evaluateDue()
+    expect(h.repo.tickets.get(waiting)?.ended?.outcome).toBe('completed')
+    expect(h.repo.tickets.get(waiting)?.follows).toEqual([{ thread: 'gh:pr-1', own: true }])
+    expect(h.repo.tickets.get(merged)?.ended?.outcome).toBe('merged')
+    for (const id of [working, question, blocked, pending, delivered, mixed]) expect(h.repo.tickets.get(id)?.ended).toBeUndefined()
+    expect(h.repo.tickets.get(question)?.attention?.question).toBe('Use the new spec?')
+    h.pump()
+    h.tick(1)
+    expect(h.engine.report(delivered, { state: 'ready', summary: 'Updated' }).ended?.outcome).toBe('completed')
+    enabled = true
+    expect(h.engine.report(working, { state: 'ready', summary: 'Review' }).ended).toBeUndefined()
+    h.engine.threadClosed({ source: 'gh', id: 'pr-2' }, 'merged', '2026-09-23T00:00:03Z')
+    expect(h.repo.tickets.get(working)?.ended?.outcome).toBe('merged')
+  })
   it('ends a ticket by the same rule on a close and on a ready report: once no PR it opened is open, as the latest of them ended', () => {
     const h = harness()
     const ticketId = accepted(h).ticketId!
