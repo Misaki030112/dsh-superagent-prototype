@@ -17,7 +17,7 @@ The tabs follow the workflow: **Overview**, **Source**, **Trigger**, **Eval**, *
 | Tab | Shows |
 | --- | --- |
 | Overview | Tickets needing action, system problems, activity counts for the last 24 hours, and Executor load. Each block links to its detailed page |
-| Source | Source state, setup problems and non-zero counts. Filtered Triggers and dropped messages cover the same 24-hour window as Overview |
+| Source | Source state, setup problems and non-zero counts. GitHub shows its verified repository and identity even when event reception is off. Filtered Triggers and dropped messages cover the same 24-hour window as Overview |
 | Trigger | Threads filtered by Subscribed, Evaluating, New Triggers in 24 h, or All Threads. Each Thread shows its Triggers newest first, Decisions and Subscriptions |
 | Eval | Decisions with their reason and matched rules |
 | Execution | Executor state, Pause processing, and Tickets filtered by Open, Pending, Working, Waiting for a Trigger or Ended. Ticket details show actions, authorization, waiting Inputs, Subscriptions and Assignments |
@@ -31,9 +31,15 @@ A human follow-up still owned by an Executor is marked **Delivered to Ticket**, 
 
 Ticket details show the originating Trigger, Decision and reason, scope and Policy version. Assignments and secondary details are folded below the immediate actions. **Retry** is available for failed Input delivery or a Ticket waiting for a person after a blocked or failed Report. Ended Tickets show outcomes such as **Pull request merged** or **Stopped by a person**.
 
+On Tickets with linked PRs, **Refresh PR status** reads the current state of each PR from GitHub. The snapshot shows when it was checked. A failed read leaves that PR unavailable. Refresh works with event intake off and never changes a Ticket, records an event or updates GitHub.
+
 ## Settings groups
 
-- **Sources:** one card per Source with its switch, fields and verified account facts. GitHub also offers receive-all switches for new Issues, pull requests, comments and default-branch CI. Polling and read limits are under Advanced.
+- **Sources** shows one card for each Source. The GitHub card has two sections.
+  - **Repository and identity** selects the working repository and App connection or existing CLI. Verify the Bot, installation account and permissions. Keep private keys and webhook secrets on the host.
+  - **Receive GitHub events** is off by default for a new deployment. Toggling it preserves the account and saved options, takes effect without a restart and leaves GitHub's settings unchanged. When enabled, App mode needs a signed HTTPS webhook and CLI mode polls. The four switches widen intake to new Issues, pull requests, comments and default-branch CI. Only CLI mode shows the polling interval and failure threshold.
+
+  With intake off, the agent can still push code, create PRs and reply. Tickets complete on `ready` without waiting for a merge. Turning intake off can also complete [Tickets already awaiting review](003-execution.md#pull-requests) on the next unpaused processing pass.
 - **Eval:** the Policy version and rules, followed by **On each Source** and the Eval settings. Each Source tab contains its allowed list, membership sync, admission table and bot list. Sync runs at startup and on **Sync now**. The admission table distinguishes receiving scope, sender membership and whether the message addresses the agent. Eval settings select the accept mode, timeout and assessment model.
 - **Execution:** worker model, concurrency, directory root, prepare command and blocked commands. Clicking an available variable inserts it into the prepare command.
 - **Prompts:** **Edit** changes team sections, built-in parts and skills. **Full prompt** shows the assembled text and compares it with saved text or defaults. **History** lists versions. Edited built-in parts are marked changed and can be reset; templates list their required placeholders.

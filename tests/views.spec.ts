@@ -102,6 +102,8 @@ it('states each Source by the first state that holds', () => {
   const host = views()
   const states = (setup: Parameters<typeof sourcesStatus>[2], health: Parameters<typeof sourcesStatus>[1] = {}) =>
     Object.fromEntries(sourcesStatus(host, health, setup).map(source => [source.id, source.state]))
+  expect(states({})).toEqual({ feishu: 'starting', github: 'off' })
+  store.saveSettings({ ...store.settings(), sources: { github: { enabled: true, config: {} } } })
   expect(states({})).toEqual({ feishu: 'starting', github: 'starting' })
   expect(states({}, { feishu: { state: 'ready', detail: '' }, history: { state: 'paused', detail: '' }, github: { state: 'error',
     detail: 'x' } }))
@@ -191,6 +193,16 @@ it('sends text without HTML, entity-encoded tags included, and with images named
   expect(plain(text)).toBe('Hello there alert(1) [image] [image]')
   expect(markdown(`**Fix** ${text}\n\n- one`)).toBe('**Fix** Hello there alert(1)  [image] [image]\n\n- one')
   expect(plain('[the docs](https://example.com) and `code` &amp; more')).toBe('the docs and code & more')
+})
+
+it('compares the first saved and removed GitHub intake settings to the off default', () => {
+  const { sources } = views()
+  const initial = store.settings()
+  const changes = () => policyHistory(store, sources, 'v').items[0]!.changes
+  store.saveSettings({ ...initial, sources: { github: { enabled: true, config: {} } } })
+  expect(changes()).toEqual([{ code: 'sourceEnabled', source: 'github' }])
+  store.saveSettings(initial)
+  expect(changes()).toEqual([{ code: 'sourceDisabled', source: 'github' }])
 })
 
 it('words each settings save by what it changed from the one before, and nothing after a gap in the history', () => {

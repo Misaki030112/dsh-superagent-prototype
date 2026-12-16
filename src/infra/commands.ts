@@ -1,8 +1,9 @@
 /** Subprocess wrapper for running gh, lark-cli, and git commands under the deployment's configured accounts. */
 import { execFile } from 'node:child_process'
-import { basename } from 'node:path'
+import { basename, join } from 'node:path'
 import { promisify } from 'node:util'
 import { z } from 'zod'
+import { withGithubToken, type GithubScope } from '../sources/github-app.ts'
 import type { Deployment } from '../deployment.ts'
 
 const exec = promisify(execFile)
@@ -68,12 +69,47 @@ export class Commands {
   async run(program: string, args: string[], cwd?: string): Promise<string> {
     try {
       const { stdout } = await exec(program, args, { cwd, signal: this.signal, timeout: TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024,
-        env: { ...process.env, ...this.environment, GH_PROMPT_DISABLED: '1', LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1', LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1' } })
+        env: { ...process.env, ...this.environment, DSH_GITHUB_APP_SECRETS_FILE: undefined, GH_PROMPT_DISABLED: '1', LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1', LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1' } })
       return stdout
     } catch (error) { throw commandError(error, program) }
   }
+  /** The App host runs only repository API calls, with no access to the operator's gh configuration. */
+  private async github(args: string[]): Promise<string> {
+    const { github: { app, cli }, stateDir } = this.deployment
+    if (!app) return this.run(cli, args)
+    const path = args[1] ?? '', repo = this.path('')
+    if (args[0] !== 'api' || (path !== repo && !path.startsWith(repo + '/'))) throw new Error('Expected a repository API call')
+    let scope: GithubScope = 'read'
+    if (args.includes('--method')) {
+      const target = path.slice(repo.length + 1)
+      const conversation = /^issues\/([1-9]\d*)\/comments$/.exec(target)
+      if (args[2] !== '--method' || args[3] !== 'POST' || (!conversation && !/^pulls\/\d+\/comments\/\d+\/replies$/.test(target))) {
+        throw new Error('Expected a GitHub comment target')
+      }
+      scope = 'comment'
+      // GitHub uses the same path for PR and Issue conversations. Resolve the target with a read token
+      // before requesting the optional Issues permission, regardless of the caller's original URL.
+      if (conversation && app.permissions.issues === 'write') {
+        const number = Number(conversation[1])
+        const issue = await this.api(z.object({ number: z.literal(number), pull_request: z.object({}).nullish() }), 'issues/' + number)
+        if (!issue.pull_request) scope = 'issueComment'
+      }
+    }
+    return withGithubToken(app, scope, async token => {
+      const env = { ...this.environment, GH_TOKEN: token, GITHUB_TOKEN: undefined, GH_HOST: 'github.com', GH_DEBUG: undefined,
+        GH_CONFIG_DIR: join(stateDir, 'app-gh'), GH_ENTERPRISE_TOKEN: undefined, GITHUB_ENTERPRISE_TOKEN: undefined }
+      try {
+        return await new Commands(this.resolved, env, AbortSignal.any([this.signal, app.signal])).run(cli, args)
+      } catch (error) {
+        if (!(error instanceof CliError)) throw error
+        const locked = error.code === 403 && /locked/i.test(error.message)
+        // CLI diagnostics can include request headers. Retain only the status needed for routing and retries.
+        throw new CliError('GitHub App API ' + (error.code ? 'HTTP ' + error.code : 'failed') + (locked ? ' (locked)' : ''), error.code, error.exitCode)
+      }
+    })
+  }
   /** Runs the agent's GitHub CLI and parses its JSON output; callers should prefer `api`, which is restricted to the configured repository and validates output. */
-  async gh<T>(args: string[]): Promise<T> { return JSON.parse(await this.run(this.deployment.github.cli, args)) as T }
+  async gh<T>(args: string[]): Promise<T> { return JSON.parse(await this.github(args)) as T }
   /**
    * Calls the GitHub API on a path within the configured repository, validating JSON output when a schema is provided
    * or returning raw CLI output (such as raw files or `--include` headers) when omitted.
@@ -82,7 +118,7 @@ export class Commands {
   async api<T>(schema: z.ZodType<T>, path: string, ...flags: string[]): Promise<T>
   async api(path: string, ...flags: string[]): Promise<string>
   async api<T>(schema: z.ZodType<T> | string, ...rest: string[]): Promise<T | string> {
-    if (typeof schema === 'string') return this.run(this.deployment.github.cli, ['api', this.path(schema), ...rest])
+    if (typeof schema === 'string') return this.github(['api', this.path(schema), ...rest])
     const [path = '', ...flags] = rest
     return schema.parse(await this.gh(['api', this.path(path), ...flags]))
   }

@@ -1,6 +1,10 @@
-import { describe, expect, it, vi } from 'vitest'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { z } from 'zod'
 import { CliError, Commands, commandError } from '../src/infra/commands.ts'
+import type { GithubApp, GithubScope } from '../src/sources/github-app.ts'
 import { feishuKind } from '../src/sources/feishu.ts'
 import { feishuChannel } from '../src/sources/feishu-trigger.ts'
 import { githubKind } from '../src/sources/github.ts'
@@ -57,6 +61,147 @@ describe('account-isolated operations', () => {
     const commands = new Commands(() => deployment, {}, new AbortController().signal); const run = vi.spyOn(commands,'run').mockResolvedValue('{"ok":true,"data":{}}')
     await send(commands, { ...reply, channel: feishuChannel('oc_1', 'om_1') })
     expect(run.mock.calls[0]![1]).toEqual(expect.arrayContaining(['--as','bot','--idempotency-key','stable-operation','--message-id','om_1']))
+  })
+})
+
+describe('GitHub App host commands', { timeout: 30_000 }, () => {
+  // Exercise the actual subprocess boundary with a local stand-in. Never invoke a signed-in gh.
+  function host(program: string, issues: 'read' | 'write' = 'read') {
+    const stateDir = mkdtempSync(join(tmpdir(), 'app-gh-'))
+    onTestFinished(() => rmSync(stateDir, { recursive: true, force: true }))
+    const cli = join(stateDir, 'gh')
+    writeFileSync(cli, `#!/bin/sh
+set -e
+test "$GH_HOST" = "github.com"
+test "$GH_CONFIG_DIR" = "$TEST_STATE/app-gh"
+test "$GH_PROMPT_DISABLED" = 1
+test -z "$GH_DEBUG$GITHUB_TOKEN$GH_ENTERPRISE_TOKEN$GITHUB_ENTERPRISE_TOKEN$DSH_GITHUB_APP_SECRETS_FILE"
+test "$1" = api
+${program}
+`, { mode: 0o700 })
+    const token = vi.fn(async (scope: GithubScope) => `${scope}-fixture`)
+    const invalidate = vi.fn()
+    const abort = new AbortController()
+    const app: GithubApp = {
+      appId: 1, installationId: 2, repositoryId: 3, botId: 4, botSlug: 'helper', account: 'acme', permissions: { issues },
+      token, invalidate, updatePermissions: vi.fn(), signal: abort.signal, stop: () => abort.abort(), recheck: async () => {},
+    }
+    const github = { ...deployment.github, cli, login: 'helper[bot]', app }
+    const commands = new Commands(() => testDeployment({ stateDir, github }), {
+      TEST_STATE: stateDir, GH_HOST: 'enterprise.invalid', GH_TOKEN: 'user', GITHUB_TOKEN: 'user', GH_DEBUG: 'api', GH_CONFIG_DIR: '/personal',
+      GITHUB_ENTERPRISE_TOKEN: 'other', GH_ENTERPRISE_TOKEN: 'other', DSH_GITHUB_APP_SECRETS_FILE: '/private',
+    }, new AbortController().signal)
+    return { commands, token, invalidate }
+  }
+
+  it('uses an isolated gh environment and refreshes the rejected read token once', async () => {
+    const { commands, token, invalidate } = host(`
+test "$2" = repos/acme/widgets/issues/8
+if test "$GH_TOKEN" = expired-fixture; then echo 'gh: HTTP 401' >&2; exit 1; fi
+test "$GH_TOKEN" = read-fixture
+echo '{"number":8}'`)
+    token.mockResolvedValueOnce('expired-fixture')
+    expect(await commands.api(z.object({ number: z.number() }), 'issues/8')).toEqual({ number: 8 })
+    expect(token.mock.calls).toEqual([['read'], ['read']])
+    expect(invalidate.mock.calls).toEqual([['read', 'expired-fixture']])
+  })
+
+  it.each([
+    ['{"number":8}', 'issueComment'],
+    ['{"number":8,"pull_request":{"url":"https://api.github.com/repos/acme/widgets/pulls/8"}}', 'comment'],
+  ])('uses the verified target to choose a minimal conversation grant for %s', async (issue, scope) => {
+    const { commands, token } = host(`
+if test "$2" = repos/acme/widgets/issues/8; then
+  test "$GH_TOKEN" = read-fixture
+  echo '${issue}'
+elif test "$3" = --paginate; then
+  test "$GH_TOKEN" = read-fixture
+  echo '[[]]'
+else
+  test "$2" = repos/acme/widgets/issues/8/comments
+  test "$3 $4" = '--method POST'
+  test "$GH_TOKEN" = ${scope}-fixture
+  echo '{"id":42}'
+fi`, 'write')
+    expect(await send(commands, reply)).toBe('sent')
+    expect(token.mock.calls).toEqual([['read'], ['read'], [scope]])
+  })
+
+  it('refuses ambiguous targets and keeps inline replies on the PR grant even with writable Issues', async () => {
+    const { commands, token } = host(`
+if test "$2" = repos/acme/widgets/issues/8; then
+  echo '{"number":9}'
+else
+  test "$2" = repos/acme/widgets/pulls/8/comments/3/replies
+  test "$GH_TOKEN" = comment-fixture
+  echo '{"id":42}'
+fi`, 'write')
+    await expect(commands.api('issues/8/comments', '--method', 'POST', '-f', 'body=Done')).rejects.toThrow()
+    await commands.api('pulls/8/comments/3/replies', '--method', 'POST', '-f', 'body=Done')
+    expect(token.mock.calls).toEqual([['read'], ['comment']])
+  })
+
+  it('stops after a second 401 and reports only the HTTP status even if gh prints headers and arguments', async () => {
+    const { commands, token } = host(`echo "gh: HTTP 401 Authorization: Bearer $GH_TOKEN $*" >&2; exit 1`)
+    await expect(commands.api('issues/8/comments', '--method', 'POST', '-f', 'body=private text'))
+      .rejects.toMatchObject({ message: 'GitHub App API HTTP 401', code: 401, exitCode: 1 })
+    expect(token.mock.calls).toEqual([['comment'], ['comment']])
+  })
+
+  it('leaves ambiguous comment failures for the outbox and checks the marker on the next attempt', async () => {
+    const { commands, token, invalidate } = host(`
+if test "$GH_TOKEN" = comment-fixture; then
+  test "$2" = repos/acme/widgets/pulls/8/comments/3/replies
+  : > "$TEST_STATE/accepted"
+  echo "gh: HTTP 502 $GH_TOKEN $*" >&2
+  exit 1
+fi
+if test "$2" = repos/acme/widgets/pulls/comments/7; then
+  echo '{"id":7,"in_reply_to_id":3}'
+elif test -f "$TEST_STATE/accepted"; then
+  echo '[[{"id":8,"user":{"id":4,"login":"helper[bot]"},"in_reply_to_id":3,"body":"<!-- dsh-superagent:stable-operation -->"}]]'
+else
+  echo '[[{"id":9,"user":{"id":4,"login":"helper[bot]"},"in_reply_to_id":6,"body":"<!-- dsh-superagent:stable-operation -->"}]]'
+fi`)
+    const review = { ...reply, channel: githubChannel(8, `https://github.com/${REPOSITORY}/pull/8#discussion_r7`) }
+    await expect(send(commands, review)).rejects.toMatchObject({ message: 'GitHub App API HTTP 502', code: 502 })
+    expect(invalidate).not.toHaveBeenCalled()
+    expect(await send(commands, review)).toBe('sent')
+    expect(token.mock.calls).toEqual([['read'], ['read'], ['comment'], ['read'], ['read']])
+  })
+
+  it('recognizes an existing reply from the same numeric Bot id after a rename', async () => {
+    const { commands, token } = host(`
+test "$GH_TOKEN" = read-fixture
+test "$2" = repos/acme/widgets/issues/8/comments
+echo '[[{"id":7,"user":{"id":4,"login":"former[bot]"},"body":"<!-- dsh-superagent:stable-operation -->"}]]'`)
+    expect(await send(commands, reply)).toBe('sent')
+    expect(token.mock.calls).toEqual([['read']])
+  })
+
+  it('ignores a copied marker from another id with the same login and posts with the comment grant', async () => {
+    const { commands, token } = host(`
+test "$2" = repos/acme/widgets/issues/8/comments
+if test "$GH_TOKEN" = read-fixture; then
+  echo '[[{"id":7,"user":{"id":99,"login":"helper[bot]"},"body":"<!-- dsh-superagent:stable-operation -->"}]]'
+else
+  test "$GH_TOKEN" = comment-fixture
+  test "$3 $4 $5" = '--method POST -f'
+  test "$6" = 'body=Done
+
+<!-- dsh-superagent:stable-operation -->'
+  echo '{"id":8}'
+fi`)
+    expect(await send(commands, reply)).toBe('sent')
+    expect(token.mock.calls).toEqual([['read'], ['comment']])
+  })
+
+  it('refuses user operations, other repositories and unsupported writes before requesting a token', async () => {
+    const { commands, token } = host('exit 1')
+    await expect(commands.gh(['api', 'user'])).rejects.toThrow()
+    await expect(commands.gh(['api', 'repos/acme/other/issues'])).rejects.toThrow()
+    await expect(commands.api('issues/8', '--method', 'PATCH', '-f', 'state=closed')).rejects.toThrow()
+    expect(token).not.toHaveBeenCalled()
   })
 })
 

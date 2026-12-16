@@ -1,12 +1,12 @@
 /** Ticket detail page: stage and actions, Mandate details, undelivered/delivered Inputs, subscribed Threads, and Assignments. */
 import { useState, type ReactNode } from 'react'
-import { ApiError, usePoll, type TicketPageView } from './api.ts'
-import { DisclosureRow, Dot, Icon, Tag, type IconName } from './controls.tsx'
+import { ApiError, usePoll, type PullSnapshot, type TicketPageView } from './api.ts'
+import { Button, DisclosureRow, Dot, Icon, Tag, type IconName } from './controls.tsx'
 import { decisionMark, reportDot, ticketMark } from './marks.ts'
-import { usePanel } from './provider.tsx'
+import { useAction, usePanel } from './provider.tsx'
 import { settingsRoute } from './route.ts'
 import { Earlier, ThreadLine, automatedRuns } from './rows.tsx'
-import { actorName, localized, readableMarkers, reasonLabel, valueLabel, when } from './text.ts'
+import { actorName, fullTime, localized, readableMarkers, reasonLabel, valueLabel, when } from './text.ts'
 import { ActionLink, ConfirmButton, ExternalLink, Hint, KeyValues, LabelValue, LoadState, MarkdownLite, PageHead, Section, SessionButton,
   StageMark, When } from './widgets.tsx'
 
@@ -105,6 +105,28 @@ function MandateDetails({ ticket, actor }: { ticket: TicketPageView; actor: stri
   </Section>
 }
 
+/** Local snapshot only. The ticket page's normal refresh must never schedule GitHub reads. */
+function LinkedPulls({ ticket }: { ticket: TicketPageView }) {
+  const { t, call } = usePanel()
+  const [snapshot, setSnapshot] = useState<PullSnapshot>()
+  const refresh = useAction(async () => setSnapshot(await call('GET tickets/:id/pulls', { id: ticket.id })))
+  return <Section title={t('ticketPulls')} icon="pull" hint={t('ticketPullsHint')} action={
+    <Button variant="outline" size="sm" icon={<Icon name="refresh" size={14} />} disabled={refresh.busy}
+      onClick={() => { void refresh.run() }}>{t(refresh.busy ? 'loading' : 'ticketPullsRefresh')}</Button>}>
+    <div className="dt-row-meta" aria-live="polite">
+      {ticket.pulls.map(({ number, url }) => {
+        const state = snapshot?.pulls.find(pr => pr.number === number)?.state
+        return <span className="dt-lv" key={number}>
+          <ExternalLink href={url} icon="pull">#{number}</ExternalLink>
+          {state && <Tag tone={state === 'unavailable' ? 'warning' : state === 'open' ? 'success' : 'neutral'}>
+            {t(`ticketPull.${state}`)}</Tag>}
+        </span>
+      })}
+      {snapshot && <time dateTime={snapshot.checkedAt}>{t('ticketPullsChecked', { time: fullTime(snapshot.checkedAt, t('lang')) })}</time>}
+    </div>
+  </Section>
+}
+
 export function TicketPage({ id }: { id: string }) {
   const { t, call } = usePanel()
   const { data, error, reload } = usePoll(() => call('GET tickets/:id', { id }), [id])
@@ -153,6 +175,7 @@ export function TicketPage({ id }: { id: string }) {
     {data.deliveryError && <p className="dt-banner dt-danger dt-mono">
       <span className="dt-banner-label">{t('deliveryFailedPrefix')}</span>{data.deliveryError}
     </p>}
+    {data.pulls.length > 0 && <LinkedPulls key={JSON.stringify([data.id, data.pulls])} ticket={data} />}
     <MandateDetails ticket={data} actor={actor} />
     {undelivered.length > 0 && <Section title={t('undeliveredInputs')} count={undelivered.length}>
       <Hint>{data.deliveryError ? t('inputRetryHint') : data.paused ? t('inputPausedHint') : t('inputWaitingHint')}</Hint>

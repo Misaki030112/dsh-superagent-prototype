@@ -14,6 +14,9 @@ import { SetupError, type SetupProblem } from '../setup.ts'
 import { UserError, type EngineForPeople, type Ticket } from '../core/index.ts'
 import type { Deployment, Machine } from '../deployment.ts'
 import type { DshExecutor } from '../executor/dsh.ts'
+import type { Commands } from '../infra/commands.ts'
+import { pullsOf } from '../sources/github-pull.ts'
+import { githubPage } from '../sources/github-trigger.ts'
 import type { Health } from '../sources/host.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import type { Sessions } from './sessions.ts'
@@ -30,6 +33,7 @@ import { executorLoad, ticketDetail, ticketList } from './views/tickets.ts'
 
 export interface HttpHost {
   readonly store: Store
+  readonly commands: Pick<Commands, 'api'>
   /** Feishu message links resolved since startup, used by search to match AppLink URLs. */
   readonly sourceLinks: Pick<TextCache, 'entries'>
   readonly sources: SourceRegistry
@@ -112,13 +116,33 @@ const views = (runtime: HttpHost): ViewHost => ({ store: runtime.store, sources:
 const setupState = (runtime: HttpHost): SetupState => ({ deployment: runtime.configured() ? runtime.deployment : undefined,
   problem: runtime.setupProblem, feishuProblem: runtime.feishuProblem })
 export type StateView = ReturnType<typeof stateView>
+const linkedPulls = (ticket: Ticket) => [...new Set(pullsOf(ticket).filter(n => Number.isSafeInteger(n) && n > 0))]
 /** Builds a ticket's detail view; `environment` is empty while waiting for setup because it requires the resolved deployment. */
 function ticketPage(runtime: HttpHost, id: string) {
   const detail = ticketDetail(views(runtime), id), ticket = runtime.store.tickets.get(id)
   if (!detail || !ticket) throw new RouteError(404, 'Ticket not found')
-  return { ...detail, environment: runtime.configured() ? runtime.ticketEnvironment(ticket) : [] }
+  const pulls = runtime.configured() ? linkedPulls(ticket).map(number => ({ number, url: githubPage(runtime.deployment.repository, number, true) })) : []
+  return { ...detail, pulls, environment: runtime.configured() ? runtime.ticketEnvironment(ticket) : [] }
 }
 export type TicketPageView = ReturnType<typeof ticketPage>
+/** A manual snapshot never feeds the Source, observes a lifecycle change, or writes back to the ticket. */
+async function pullSnapshot(runtime: HttpHost, id: string): Promise<ApiResponse<'GET tickets/:id/pulls'>> {
+  const ticket = runtime.store.tickets.get(id)
+  if (!ticket) throw new RouteError(404, 'Ticket not found')
+  if (!runtime.configured()) throw new RouteError(400, 'GitHub setup is incomplete')
+  const pulls: ApiResponse<'GET tickets/:id/pulls'>['pulls'] = []
+  for (const number of linkedPulls(ticket)) {
+    try {
+      const pr = await runtime.commands.api(z.object({ number: z.literal(number), state: z.enum(['open', 'closed']), merged: z.boolean() }),
+        `pulls/${number}`)
+      pulls.push({ number, state: pr.merged ? 'merged' : pr.state })
+    } catch {
+      // A missing or inaccessible PR does not invalidate the other results. Keep CLI diagnostics private.
+      pulls.push({ number, state: 'unavailable' })
+    }
+  }
+  return { pulls, checkedAt: new Date().toISOString() }
+}
 function promptsView(runtime: HttpHost, revision: number | undefined, offset: number) {
   const current = runtime.prompts.current()
   const shown = revision === undefined || revision === current.revision ? current : runtime.prompts.version(revision)
@@ -190,6 +214,7 @@ function routes(runtime: HttpHost): Routes {
       return ticketList(views(runtime), state, offset, limit)
     },
     'GET tickets/:id': ({ params }) => ticketPage(runtime, params.id),
+    'GET tickets/:id/pulls': ({ params }) => pullSnapshot(runtime, params.id),
     'POST tickets/:id/retry': ({ params }) => { const id = ticket(params.id); runtime.engine.retryTicket(id); return { retried: true } },
     'POST tickets/:id/stop': ({ params }) => { const id = ticket(params.id); runtime.engine.stopTicket(id); return { stopped: true } },
     'POST executor/pause': async ({ body }) => runtime.settings.pause(z.object({ paused: z.boolean() }).parse(await body()).paused, 'panel'),

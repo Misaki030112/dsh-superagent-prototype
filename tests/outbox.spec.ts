@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import type { OutboundMessage } from '../src/core/index.ts'
 import { Commands } from '../src/infra/commands.ts'
+import { githubChannel } from '../src/sources/github-trigger.ts'
 import type { SourceKind } from '../src/sources/kind.ts'
 import { feishu, startRuntime, type Host } from './fixtures/host.ts'
 
@@ -13,6 +14,23 @@ async function at(ms: number) {
   vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + ms })
   try { await h.runtime.pump(); await h.runtime.sendReplies() } finally { vi.useRealTimers() }
 }
+
+it('posts GitHub replies with intake off and still holds replies for a disabled Feishu source', async () => {
+  const settings = h.runtime.store.settings()
+  settings.sources.github!.enabled = false
+  settings.sources.feishu!.enabled = false
+  h.runtime.store.saveSettings(settings)
+  const gh = vi.mocked(Commands.prototype.gh).mockClear().mockResolvedValueOnce([[]]).mockResolvedValueOnce({ id: 99 })
+  const lark = vi.mocked(Commands.prototype.lark).mockClear()
+  h.runtime.outbox.send({ id: 'reply', channel: githubChannel(8), text: 'Done', kind: 'reply' })
+  h.runtime.outbox.send({ id: 'held', channel: feishu('1', 'x').channel!, text: 'Done', kind: 'reply' })
+  await h.runtime.sendReplies()
+  expect(h.runtime.outbox.status('reply')).toBe('sent')
+  expect(gh).toHaveBeenCalledWith(['api', 'repos/acme/widgets/issues/8/comments', '--method', 'POST', '-f',
+    'body=Done\n\n<!-- dsh-superagent:reply -->'])
+  expect(h.runtime.outbox.status('held')).toBe('pending')
+  expect(lark).not.toHaveBeenCalled()
+})
 
 it('holds every message while processing is paused, and sends it once processing resumes', async () => {
   const lark = vi.mocked(Commands.prototype.lark)

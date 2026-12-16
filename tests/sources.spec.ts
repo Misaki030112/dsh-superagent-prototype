@@ -8,7 +8,8 @@ import { runFeishu } from '../src/sources/feishu-loops.ts'
 import { commentTrigger, githubAddress, githubChannel, issueTrigger, type GithubComment, type GithubIssue } from '../src/sources/github-trigger.ts'
 import { claimPull, observePull, pullEndNotices, pullOf, ticketBranch, type Pull } from '../src/sources/github-pull.ts'
 import { ciCounts, ciFact, ciSummary } from '../src/sources/github-read.ts'
-import { apply as applyGithub, githubKind, pollFailure, pollRound } from '../src/sources/github.ts'
+import type { GithubApp } from '../src/sources/github-app.ts'
+import { apply as applyGithub, consumeGithub, githubKind, pollFailure, pollRound } from '../src/sources/github.ts'
 import { pollThreads as pollGithubThreads } from '../src/sources/github.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
 import { cursorAt, POLL_HORIZON_MS } from '../src/sources/poll.ts'
@@ -26,7 +27,7 @@ import { join } from 'node:path'
 const MEMBER = 'ou_alice'
 function host(overrides: Partial<SourceContextDeps> = {}) {
   const store = new Store(join(mkdtempSync(join(tmpdir(), 'sources-')), 'db.sqlite'))
-  const settings = SettingsSchema.parse({ policy: { sources: { feishu: { allowed: [{ id: 'ou_alice', name: 'Alice' }], syncChat: 'oc_team' }, github: { allowed: [{ id: 'alice' }] } } }, eval: { mode: 'auto' }, sources: { feishu: { enabled: true, config: { chats: [{ chatId: 'oc_team', listen: 'mentions' }, { chatId: 'oc_observed', listen: 'all' }], directMessages: true } } } })
+  const settings = SettingsSchema.parse({ policy: { sources: { feishu: { allowed: [{ id: 'ou_alice', name: 'Alice' }], syncChat: 'oc_team' }, github: { allowed: [{ id: 'alice' }] } } }, eval: { mode: 'auto' }, sources: { github: { enabled: true, config: {} }, feishu: { enabled: true, config: { chats: [{ chatId: 'oc_team', listen: 'mentions' }, { chatId: 'oc_observed', listen: 'all' }], directMessages: true } } } })
   store.saveSettings(settings)
   const board = new HealthBoard()
   const sources = new SourceRegistry(() => store.settings(), board)
@@ -48,9 +49,9 @@ function host(overrides: Partial<SourceContextDeps> = {}) {
   return { ...value, ...context, health, store, engine, commands: parts.commands, receive, executor }
 }
 const healthOf = new WeakMap<SourceRegistry, HealthBoard>()
-function emptyRegistry(): SourceRegistry {
+function emptyRegistry(settings = SettingsSchema.parse({ sources: { github: { enabled: true, config: {} } } })): SourceRegistry {
   const board = new HealthBoard()
-  const sources = new SourceRegistry(() => SettingsSchema.parse({}), board)
+  const sources = new SourceRegistry(() => settings, board)
   healthOf.set(sources, board)
   return sources
 }
@@ -759,6 +760,44 @@ describe('github source', () => {
     expect(h.health.github).toMatchObject({ state: 'ready', detail: expect.stringContaining('deleted on GitHub: #5, #7, #8') })
     h.store.close()
   })
+  it('does no CLI polling until enabled, starts immediately, and cancels its timer on disable', async () => {
+    const settings = SettingsSchema.parse({})
+    const sources = emptyRegistry(settings)
+    const h = host({ sources })
+    vi.spyOn(h.commands, 'withSignal').mockReturnValue(h.commands)
+    const reads = github(h, { notifications: [] })
+    const disposers: (() => unknown)[] = []
+    const toggle = (enabled: boolean) => {
+      settings.sources.github = { enabled, config: {} }
+      sources.changes.dispatchEvent(new Event('github'))
+    }
+    vi.useFakeTimers()
+    try {
+      applyGithub({ orchestrator: h, effect: (effect: () => () => unknown) => { disposers.push(effect()) } } as never)
+      await vi.advanceTimersByTimeAsync(3600_000)
+      expect(h.health.github).toMatchObject({ state: 'paused', code: 'sourceOff' })
+      expect(reads).toEqual([])
+      expect(vi.getTimerCount()).toBe(0)
+      toggle(true)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(bare(reads)).toEqual(['notifications'])
+      expect(h.health.github?.state).toBe('ready')
+      toggle(true)
+      await vi.advanceTimersByTimeAsync(59_999)
+      expect(bare(reads)).toEqual(['notifications'])
+      toggle(false)
+      await vi.advanceTimersByTimeAsync(3600_000)
+      expect(bare(reads)).toEqual(['notifications'])
+      expect(vi.getTimerCount()).toBe(0)
+      toggle(true)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(bare(reads)).toEqual(['notifications', 'notifications'])
+    } finally {
+      for (const dispose of disposers.reverse()) await dispose()
+      vi.useRealTimers()
+      h.store.close()
+    }
+  })
   it('waits for setup, pauses while the Source is off, and counts only consecutive failed polls towards an error', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     try {
@@ -1183,6 +1222,290 @@ describe('feishu event consumer', () => {
     await vi.waitFor(() => expect(health.feishu).toMatchObject({ state: 'ready' }), until)
     controller.abort(); await running; store.close()
   }, 20_000)
+})
+
+describe('GitHub App webhook intake', () => {
+  const author = { id: 15, login: 'alice', type: 'User' }
+  const bot = { id: 56, login: 'old-name[bot]', type: 'Bot' }
+  const comment = (number: number, id: number, body: string, user = author) => ({
+    id, body, user, updated_at: new Date().toISOString(), issue_url: 'https://api.github.com/repos/acme/widgets/issues/' + number,
+    html_url: 'https://github.com/acme/widgets/issues/' + number + '#issuecomment-' + id,
+  })
+  const event = (item: ReturnType<typeof comment>) => ({
+    id: 'delivery-' + item.id, event: 'issue_comment', payload: { action: 'created', issue: { number: 42 }, comment: item, sender: item.user },
+  })
+  const fixture = (extra: Partial<SourceContextDeps> = {}) => {
+    let access = new AbortController()
+    const app: GithubApp = { appId: 7, installationId: 12, repositoryId: 34, account: 'acme', botId: 56, botSlug: 'helper',
+      webhook: { revision: 'first', verify: () => true }, permissions: {}, get signal() { return access.signal },
+      token: async () => 'test-only', invalidate: vi.fn(), updatePermissions: vi.fn(), stop: () => access.abort(), recheck: vi.fn(async () => { access = new AbortController() }) }
+    const deployment = testDeployment({ github: { ...testDeployment().github, app, login: 'helper[bot]' } })
+    const h = host({ deployment, ...extra })
+    const routes: Record<string, unknown> = { issues: [] }
+    const reads = github(h, routes)
+    vi.spyOn(h.commands, 'withSignal').mockReturnValue(h.commands)
+    return { h, app, routes, reads }
+  }
+  it('delivers only received mentions and ignores Bot echoes and duplicate logical events', async () => {
+    const { h, routes, reads } = fixture()
+    const one = comment(42, 1, '@helper please fix')
+    const echo = comment(42, 3, '@helper echo', bot)
+    routes['issues/comments'] = [comment(43, 2, '@helper[bot] missed mention')]
+    await consumeGithub(h, event(one))
+    await consumeGithub(h, event(echo))
+    await consumeGithub(h, { ...event(one), id: 'another-guid' })
+    expect(h.receive.mock.calls.map(([t]) => t.text)).toEqual([one.body])
+    const trigger = h.receive.mock.calls[0]![0]
+    expect(trigger).toMatchObject({ actor: { id: 'alice' }, human: true, addressed: 'mention' })
+    expect(h.engine.candidate(trigger.id)?.strength).toBe('explicit')
+    await expect(pollRound(h)).rejects.toThrow(/legacy GitHub CLI/)
+    expect(reads).toEqual([])
+    expect(h.store.get(KV.github.since)).toBeUndefined()
+    h.store.close()
+  })
+  it('keeps the App identity with intake off and creates a fresh route on each live enable', async () => {
+    const settings = SettingsSchema.parse({})
+    const sources = emptyRegistry(settings)
+    const { h, app, reads } = fixture({ sources })
+    delete app.webhook
+    const disposers: (() => unknown)[] = []
+    const unregister = vi.fn()
+    const register = vi.fn((_route: { handler: (req: unknown, res: unknown) => Promise<void> }) => unregister)
+    const toggle = (revision?: string) => {
+      settings.sources.github = { enabled: !!revision, config: {} }
+      if (revision) app.webhook = { revision, verify: () => true }
+      else delete app.webhook
+      sources.changes.dispatchEvent(new Event('github'))
+    }
+    const last = KV.github.lastDelivery('7:12:34:first')
+    h.store.set(last, Date.now())
+    vi.useFakeTimers()
+    try {
+      applyGithub({ orchestrator: h, webServer: { register }, effect: (effect: () => () => unknown) => { disposers.push(effect()) } } as never)
+      await vi.advanceTimersByTimeAsync(3600_000)
+      expect(h.health.github).toMatchObject({ state: 'paused', code: 'sourceOff' })
+      expect(register).not.toHaveBeenCalled()
+      expect(vi.getTimerCount()).toBe(0)
+      expect(app.signal.aborted).toBe(false)
+      toggle('first')
+      await vi.advanceTimersByTimeAsync(0)
+      expect(register).toHaveBeenCalledOnce()
+      expect(h.health.github?.state).toBe('ready')
+      settings.sources.github!.config.observeIssues = true
+      sources.changes.dispatchEvent(new Event('github'))
+      await vi.advanceTimersByTimeAsync(0)
+      expect(register).toHaveBeenCalledOnce()
+      expect(unregister).not.toHaveBeenCalled()
+      toggle()
+      expect(unregister).toHaveBeenCalledOnce()
+      toggle('second')
+      await vi.advanceTimersByTimeAsync(0)
+      expect(register).toHaveBeenCalledTimes(2)
+      expect(h.health.github?.detail).toContain('Waiting for a signed GitHub webhook')
+      const req = { method: 'POST', complete: true, headers: { 'content-type': 'application/json', 'x-github-event': 'ping',
+        'x-hub-signature-256': 'test', 'x-github-delivery': '0d91ac6e-8018-48ea-8c19-5eb25c5eac6b' }, iterator: () => [Buffer.from('{}')] }
+      const res = { writeHead: vi.fn(), end: vi.fn() }
+      await register.mock.calls[0]![0].handler(req, res)
+      expect(res.writeHead).toHaveBeenLastCalledWith(503)
+      await register.mock.calls[1]![0].handler(req, res)
+      expect(res.writeHead).toHaveBeenLastCalledWith(202)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(h.health.github?.state).toBe('ready')
+      expect(app.recheck).not.toHaveBeenCalled()
+      toggle()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(unregister).toHaveBeenCalledTimes(2)
+      expect(h.health.github).toMatchObject({ state: 'paused', code: 'sourceOff' })
+      expect(app.signal.aborted).toBe(false)
+      expect(h.receive).not.toHaveBeenCalled()
+      expect(reads).toEqual([])
+    } finally {
+      for (const dispose of disposers.reverse()) await dispose()
+      vi.useRealTimers()
+      h.store.close()
+    }
+  })
+  it('pauses stored work until a stopped identity passes re-verification after re-enabling intake', async () => {
+    const settings = SettingsSchema.parse({})
+    const sources = emptyRegistry(settings)
+    const { h, app } = fixture({ sources })
+    const binding = '7:12:34', access = KV.github.access(binding)
+    const saved = event(comment(42, 23, '@helper queued earlier'))
+    const pending = KV.github.pending(binding + ':' + saved.id)
+    const disposers: (() => unknown)[] = []
+    delete app.webhook
+    app.stop()
+    h.store.set(access, 'revoked')
+    h.store.set(KV.github.lastDelivery(binding + ':first'), Date.now())
+    h.store.set(pending, { ...saved, binding, attempts: 0, received: Date.now(), due: Date.now() })
+    vi.mocked(app.recheck).mockRejectedValueOnce(new Error('Still suspended'))
+    vi.useFakeTimers()
+    try {
+      applyGithub({ orchestrator: h, webServer: { register: () => () => {} },
+        effect: (effect: () => () => unknown) => { disposers.push(effect()) } } as never)
+      await vi.advanceTimersByTimeAsync(60000)
+      expect(app.recheck).not.toHaveBeenCalled()
+      expect(h.store.get(access)).toBe('revoked')
+      app.webhook = { revision: 'first', verify: () => true }
+      settings.sources.github = { enabled: true, config: {} }
+      sources.changes.dispatchEvent(new Event('github'))
+      await vi.advanceTimersByTimeAsync(4999)
+      expect(h.health.github).toMatchObject({ state: 'error', detail: 'Still suspended' })
+      expect(h.store.get(access)).toBe('recheck')
+      expect(h.receive).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(h.store.get(access)).toBeUndefined()
+      expect(h.health.github?.state).toBe('ready')
+      expect(h.receive).toHaveBeenCalledOnce()
+      expect(h.store.get(pending)).toBeUndefined()
+    } finally {
+      for (const dispose of disposers.reverse()) await dispose()
+      vi.useRealTimers()
+      h.store.close()
+    }
+  })
+  it('does no API work at startup or idle even with an old cursor, subscriptions and active PRs', async () => {
+    const { h, app, routes, reads } = fixture({ sources: emptyRegistry() })
+    const stream = KV.github.stream('app:7:12:34:comments')
+    const earlier = new Date(Date.now() - 120_000).toISOString()
+    const saved = { since: earlier, started: { mentions: earlier } }
+    h.store.set(stream, saved)
+    h.store.set(KV.github.lastDelivery('7:12:34:first'), Date.now())
+    h.store.tickets.save({ ...openTicket('t7'), ...pulled(70) })
+    subscribed(h, { source: 'github', id: '42' })
+    routes['issues/comments'] = [comment(44, 11, '@helper missed this')]
+    const disposers: (() => unknown)[] = []
+    vi.useFakeTimers()
+    try {
+      applyGithub({ orchestrator: h, webServer: { register: () => () => {} },
+        effect: (effect: () => () => unknown) => { disposers.push(effect()) } } as never)
+      await vi.advanceTimersByTimeAsync(60 * 60_000)
+      expect(h.health.github?.state).toBe('ready')
+      expect(reads).toEqual([])
+      expect(app.recheck).not.toHaveBeenCalled()
+      expect(h.receive).not.toHaveBeenCalled()
+      expect(h.store.get(stream)).toEqual(saved)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      for (const dispose of disposers.reverse()) await dispose()
+      vi.useRealTimers()
+      h.store.close()
+    }
+  })
+  it('resumes a stored retry exactly when due, then returns to a timer-free wait', async () => {
+    const { h, reads } = fixture({ sources: emptyRegistry() })
+    const binding = '7:12:34'
+    const saved = event(comment(42, 22, '@helper already received'))
+    const pending = KV.github.pending(binding + ':' + saved.id)
+    const disposers: (() => unknown)[] = []
+    vi.useFakeTimers()
+    try {
+      const now = Date.now()
+      h.store.set(KV.github.lastDelivery(binding + ':first'), now)
+      h.store.set(pending, { ...saved, binding, attempts: 2, received: now - 5000, due: now + 10000 })
+      applyGithub({ orchestrator: h, webServer: { register: () => () => {} },
+        effect: (effect: () => () => unknown) => { disposers.push(effect()) } } as never)
+      await vi.advanceTimersByTimeAsync(9999)
+      expect(h.receive).not.toHaveBeenCalled()
+      expect(h.health.github?.detail).toContain('awaiting retry')
+      await vi.advanceTimersByTimeAsync(1)
+      expect(h.receive).toHaveBeenCalledOnce()
+      expect(h.store.get(pending)).toBeUndefined()
+      expect(h.health.github?.state).toBe('ready')
+      expect(reads).toEqual([])
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      for (const dispose of disposers.reverse()) await dispose()
+      vi.useRealTimers()
+      h.store.close()
+    }
+  })
+  it('skips other branches and stale SHAs when watching default-branch CI', async () => {
+    const { h, routes, reads } = fixture()
+    const settings = h.store.settings()
+    h.store.saveSettings({ ...settings, sources: { ...settings.sources, github: { enabled: true, config: { observeCi: true } } } })
+    const check = (head_branch: string, head_sha: string) => consumeGithub(h, { id: head_sha, event: 'check_suite',
+      payload: { repository: { default_branch: 'main' }, check_suite: { head_branch, head_sha } } })
+    routes['commits/main'] = { sha: 'current' }
+    await check('other', 'xyz')
+    expect(reads).toEqual([])
+    await check('main', 'stale')
+    expect(bare(reads)).toEqual(['commits/main'])
+    expect(h.store.get(KV.github.branchCi)).toBeUndefined()
+    await check('main', 'current')
+    expect(h.store.get(KV.github.branchCi)).toMatchObject({ branch: 'main', revision: 0 })
+    h.store.close()
+  })
+  it('binds the Bot PR on its webhook, limits CI to the affected head and closes the original ticket', async () => {
+    const { h, routes, reads } = fixture()
+    h.store.tickets.save({ ...openTicket('t7'), execution: execution('fix-7') })
+    h.store.tickets.save({ ...openTicket('t8'), ...pulled(71) })
+    const pr = { ...agentsPull(70, 'agent/fix-7'), user: bot, head: { sha: 'abc', ref: 'agent/fix-7', repo: { id: 34, full_name: 'acme/widgets' } } }
+    routes['pulls/70'] = pr
+    await consumeGithub(h, { id: 'open', event: 'pull_request', payload: { number: 70, action: 'opened', sender: bot } })
+    expect(h.store.tickets.get('t7')?.follows).toEqual([{ thread: 'github:70', own: true }])
+    expect(h.receive).not.toHaveBeenCalled()
+    reads.length = 0
+    await consumeGithub(h, { id: 'unrelated', event: 'status', payload: { sha: 'def' } })
+    expect(reads).toEqual([])
+    routes['commits/abc/check-runs'] = { check_runs: [{ name: 'unit', status: 'completed', conclusion: 'failure' }] }
+    await consumeGithub(h, { id: 'c1', event: 'status', payload: { sha: 'abc' } })
+    expect(h.receive).toHaveBeenCalledOnce()
+    await consumeGithub(h, { id: 'c2', event: 'check_run', payload: { check_run: { head_sha: 'abc' } } })
+    expect(h.receive).toHaveBeenCalledOnce()
+    expect(h.receive.mock.calls[0]![0].meta).toMatchObject({ number: 70, ci: true, revision: 1 })
+    routes['commits/abc/check-runs'] = { check_runs: [{}] }
+    await expect(consumeGithub(h, { id: 'bad', event: 'check_suite', payload: { check_suite: { head_sha: 'abc' } } })).rejects.toThrow(/Incomplete CI/)
+    expect(h.store.get(KV.github.ci(70))?.revision).toBe(1)
+    expect(h.receive).toHaveBeenCalledOnce()
+    expect(bare(reads)).not.toContain('pulls/71')
+    routes['pulls/70'] = { ...pr, state: 'closed', merged: true, merged_at: new Date().toISOString() }
+    await consumeGithub(h, { id: 'close', event: 'pull_request', payload: { number: 70, action: 'closed' } })
+    expect(h.store.tickets.get('t7')?.ended?.outcome).toBe('merged')
+    h.store.close()
+  })
+  it('retains an earlier CLI binding on reopen without adopting a fork or a new PR by the old account', async () => {
+    const { h } = fixture()
+    h.store.tickets.save({ ...openTicket('t7'), execution: execution('fix-7'),
+      follows: [{ thread: 'github:70', own: true }, { thread: 'github:72', own: true, closed: { at: '2026-09-02T00:00:00.000Z', outcome: 'closed' } }] })
+    const pr = { ...agentsPull(72, 'agent/fix-7'), head: { sha: 'abc', ref: 'agent/fix-7', repo: { id: 34, full_name: 'acme/widgets' } } }
+    subscribed(h, { source: 'github', id: '70' })
+    expect(claimPull(h, 't7', { ...pr, number: 70 })).toBeUndefined()
+    expect(h.store.threads.get('github:70')?.meta.headSha).toBe('abc')
+    expect(claimPull(h, 't7', { ...pr, number: 73 })).toMatch(/does not belong/)
+    await observePull(h, { ...pr, head: { ...pr.head, repo: { id: 88, full_name: 'fork/widgets' } } })
+    expect(h.store.tickets.get('t7')?.follows?.[1]?.closed).toBeDefined()
+    await observePull(h, pr)
+    expect(h.store.tickets.get('t7')?.follows).toEqual([{ thread: 'github:70', own: true }, { thread: 'github:72', own: true }])
+    h.store.close()
+  })
+  it('registers only the webhook path, waits for signed traffic, wakes on receipt and disposes the route', async () => {
+    const { h, reads } = fixture({ sources: emptyRegistry() })
+    const disposers: (() => unknown)[] = []
+    const unregister = vi.fn()
+    const register = vi.fn((_route: { handler: (req: unknown, res: unknown) => Promise<void> }) => unregister)
+    applyGithub({ orchestrator: h, webServer: { register }, effect: (effect: () => () => unknown) => { disposers.push(effect()) } } as never)
+    try {
+      await vi.waitFor(() => expect(h.health.github?.state).toBe('paused'))
+      expect(reads).toEqual([])
+      expect(register).toHaveBeenCalledWith(expect.objectContaining({ kind: 'exact', path: '/webhooks/github' }))
+      const delivery = event(comment(42, 3, '@helper please fix'))
+      const body = Buffer.from(JSON.stringify({ ...delivery.payload, repository: { id: 34 }, installation: { id: 12 } }))
+      const req = { method: 'POST', headers: { 'content-type': 'application/json', 'x-github-event': delivery.event,
+        'x-hub-signature-256': 'test', 'x-github-delivery': '7819af7b-9496-4339-8647-31cb5a532a48' }, complete: true, iterator: () => [body] }
+      const res = { writeHead: vi.fn(), end: vi.fn() }
+      await register.mock.calls[0]![0].handler(req, res)
+      expect(res.writeHead).toHaveBeenCalledWith(202)
+      await vi.waitFor(() => expect(h.health.github?.state).toBe('ready'))
+      expect(h.receive).toHaveBeenCalledOnce()
+      expect(h.store.keys(KV.github.pending)).toEqual([])
+      expect(reads).toEqual([])
+    } finally {
+      for (const dispose of disposers.reverse()) await dispose()
+      h.store.close()
+    }
+    expect(unregister).toHaveBeenCalledOnce()
+  })
 })
 
 describe('observing the GitHub repository', () => {

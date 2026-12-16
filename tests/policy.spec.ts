@@ -14,7 +14,8 @@ const feishuSource = (config: { chats: { chatId: string; listen: 'mentions' | 'a
 const base = SettingsSchema.parse({
   policy: { sources: { feishu: { allowed: [{ id: MEMBER, name: 'Alice' }], syncChat: CHAT }, github: { allowed: [{ id: 'Alice' }] } } },
   eval: { mode: 'auto' },
-  sources: { feishu: feishuSource({ chats: [{ chatId: CHAT, listen: 'mentions' }, { chatId: OBSERVED, listen: 'all' }], directMessages: true }) },
+  sources: { feishu: feishuSource({ chats: [{ chatId: CHAT, listen: 'mentions' }, { chatId: OBSERVED, listen: 'all' }], directMessages: true }),
+    github: { enabled: true, config: {} } },
 })
 function setup(settings: Settings = base) {
   const sources = new SourceRegistry(() => settings)
@@ -40,7 +41,8 @@ describe('source scope', () => {
   it('listens to nothing from a configured Source whose plugin is not loaded, and keeps an invalid stored configuration disabled', () => {
     const bare = new SourceRegistry(() => base)
     expect(bare.scope(feishu())).toEqual({ listened: false, reason: 'source_not_installed' })
-    expect(bare.scope(github('anyone'))).toEqual({ listened: true, observed: false })
+    expect(bare.scope(github('anyone'))).toEqual({ listened: false, reason: 'source_not_installed' })
+    expect(bare.scope({ source: 'other', meta: {} })).toEqual({ listened: true, observed: false })
     const broken = new SourceRegistry(() => SettingsSchema.parse({ sources: { feishu: { enabled: true, config: { chats: 'oops' } } } }))
     broken.register(feishuKind)
     expect(broken.instance('feishu')).toMatchObject({ enabled: false })

@@ -48,7 +48,7 @@ export class Engine {
   receive(trigger: Trigger): ReceiveResult { return this.repo.atomic(() => this.intake.receive(trigger)) }
   /**
    * A Source's request to make an open ticket follow one of its Threads, such as a pull request's, `own` when the ticket
-   * opened it: the ticket subscribes to it, and a ready report ends it only once `followsDone` holds (see `Tickets.followsDone`).
+   * opened it: the ticket subscribes to it. The Source decides whether a ready report waits for closure.
    * @throws UserError when the ticket is unknown or has ended.
    */
   bindThread(ticketId: string, thread: ThreadRef, own: boolean): Ticket {
@@ -78,6 +78,9 @@ export class Engine {
     if (policy.paused) return
     for (const ticket of this.repo.tickets.active()) {
       if (!liveTicket(ticket) && ticket.undelivered.length) this.repo.atomic(() => { this.tickets.wake(ticket.id) })
+      else if (liveTicket(ticket) && this.tickets.readyForCompletion(ticket)) {
+        this.repo.atomic(() => { this.tickets.end(ticket.id, 'executor', 'completed') })
+      }
     }
     for (const thread of this.repo.threads.active()) {
       if (thread.pending.length && !thread.evaluating) this.repo.atomic(() => { this.evals.start(thread.key, policy) })
@@ -231,8 +234,8 @@ export class Engine {
    * Record a report on an open ticket's current Assignment. Its question for a person (`attention`) is asked, kept, or
    * cleared (`null` or a `ready` report), and a replaced attention question whose reply has not been sent yet is withdrawn
    * from the outbox. A `blocked` or `failed` report holds back automated inputs until a human message arrives. A `dropped`
-   * report ends the ticket, and a `ready` report ends it: `completed` without followed Threads, else with the `followsDone`
-   * outcome once `followsDone` holds.
+   * report ends the ticket. A `ready` report completes it when no followed Thread requires a close, or uses the
+   * observed outcome once `followsDone` holds.
    * @throws UserError for an unknown or ended ticket, an ended assignment, a question that comes with a ready result or an
    * answer, or a question or answer that names a message that is not a person's or did not reach the ticket.
    */

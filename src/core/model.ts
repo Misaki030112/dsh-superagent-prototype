@@ -290,8 +290,8 @@ export interface Ticket {
   /** Inputs not yet handed to a running assignment. */
   undelivered: string[]
   /**
-   * Threads a Source made the ticket follow, such as its pull requests': a `ready` report ends the ticket only once
-   * `followsDone` holds; the close that makes it hold ends the ticket with that outcome unless its work has not finished (see
+   * Threads a Source made the ticket follow, such as its pull requests'. A `ready` report waits for closure only while
+   * the relevant Source receives close events. The final close ends the ticket with that outcome unless its work has not finished (see
    * `Tickets.unfinished`), and then its next `ready` or `dropped` report ends it.
    */
   follows?: Follow[]

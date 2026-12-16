@@ -1,5 +1,6 @@
 /** Normalizes GitHub issues, pull requests, comments, reviews, and CI transitions into domain Triggers. */
 import { z } from 'zod'
+import type { Deployment } from '../deployment.ts'
 import { key, type ChannelRef, type Trigger } from '../core/index.ts'
 import { escapeRegExp, sameName } from '../infra/text.ts'
 
@@ -17,8 +18,8 @@ export function githubAddress(url: string, repository: string): { number: number
   return { number: Number(match[3]), pr: match[2]!.toLowerCase() !== 'issues', ...match[4] ? { discussion: Number(match[4]) } : {} }
 }
 /** GitHub returns a deleted account as `null` and displays it as `ghost`. */
-export const UserSchema = z.looseObject({ login: z.string(), type: z.string().optional() }).nullable()
-  .transform(user => user ?? { login: 'ghost', type: 'User' })
+export const UserSchema = z.looseObject({ login: z.string(), id: z.number().int().positive().optional(), type: z.string().optional() }).nullable()
+  .transform(user => user ?? { login: 'ghost', type: 'User', id: undefined })
 /**
  * A GitHub comment or review; a review carries `state` and `commit_id`, and an inline review comment carries its file,
  * line, diff hunk, and `in_reply_to_id` (the root comment ID of its review thread).
@@ -45,6 +46,9 @@ export interface PullRef { number: number; isPr: boolean; url?: string; prAuthor
  */
 export const isHumanLogin = (user: { login: string; type?: string }): boolean =>
   !/\[bot\]$/.test(user.login) && (!user.type || user.type === 'User')
+/** App logins can change. Use the immutable bot user ID for ownership and echo suppression. */
+export const isSelf = (user: { login: string; id?: number }, github: Deployment['github']): boolean =>
+  github.app ? user.id === github.app.botId : sameName(user.login, github.login)
 /** Formats an inline review comment's file:line and the trailing lines of its diff hunk, which GitHub ends at the commented line. */
 export function reviewPlace(comment: GithubComment): string {
   const line = comment.line ?? comment.original_line
@@ -58,7 +62,7 @@ function commentText(comment: GithubComment, kind: 'conversation' | 'inline' | '
   return [decision, place, comment.body ?? ''].filter(Boolean).join('\n\n')
 }
 export const mentions = (text: string, login: string): boolean =>
-  new RegExp(`(?:^|[^a-zA-Z0-9_@])@${escapeRegExp(login)}(?![a-zA-Z0-9_-])`, 'i').test(text)
+  new RegExp(`(?:^|[^a-zA-Z0-9_@])@${escapeRegExp(login.replace(/\[bot\]$/i, ''))}(?![a-zA-Z0-9_-])`, 'i').test(text)
 const author = (user: { login: string; type?: string }, agent: string) =>
   ({ actor: { source: SOURCE, id: user.login }, human: isHumanLogin(user) && !sameName(user.login, agent) })
 /** Builds a trigger for a comment or review; text is empty for a bodyless comment or a `COMMENTED` review without a body. */

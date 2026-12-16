@@ -1,6 +1,9 @@
-/** GitHub source kind definition, notification and repository polling loops, and Cordis plugin entry. */
+/** GitHub App webhooks, legacy notification polling, and Cordis plugin entry. */
 import type { Context } from '@deepseek-ai/cordis'
-import { key, type Thread } from '../core/index.ts'
+import type {} from '@deepseek-ai/dsh-host-webserver'
+import { githubBinding, githubInbox, githubWebhookPath } from './github-inbox.ts'
+import { githubWebhookTrigger, type GithubWebhookDelivery } from './github-webhook.ts'
+import { key, type Thread, type Trigger } from '../core/index.ts'
 import { sameName } from '../infra/text.ts'
 import { GithubAccountsSchema } from '../deployment.ts'
 import { CliError, validItems, type Tally } from '../infra/commands.ts'
@@ -37,12 +40,23 @@ function scopeOf(meta: Record<string, unknown>): Scope | undefined {
 }
 export const githubKind: SourceKind<GithubConfig> = {
   kind: SOURCE,
+  defaultEnabled: false,
+  independentIdentity: true,
   title: { zh: 'GitHub', en: 'GitHub' },
-  description: { zh: '智能体的 GitHub 账号；接收仓库里发给它的通知、已订阅 Issue 与 PR 的讨论、CI 状态变化和 PR 合并关闭。', en: 'The agent\'s GitHub accounts; receives notifications to it in the repository, discussion on subscribed Issues and PRs, CI changes, and PR merge or close.' },
+  description: { zh: '配置工作仓库和执行身份。可单独开启 GitHub 事件接收。', en: 'Configure the working repository and identity. GitHub event intake is optional.' },
   schema: GithubConfigSchema,
   fields: [
-    { key: 'repository', type: 'text', pattern: '[A-Za-z0-9_.\\-]+/[A-Za-z0-9_.\\-]+', label: { zh: '监听的仓库', en: 'Repository' },
-      hint: { zh: '写作 owner/name。这个来源接收这个仓库的通知和讨论；保存时检查智能体账号能否推送到它，然后重启 dsh-superagent。', en: 'Written owner/name. This Source receives the repository\'s notifications and discussion; saving checks that the agent account can push to it, then restarts dsh-superagent.' } },
+    { key: 'repository', type: 'text', pattern: '[A-Za-z0-9_.\\-]+/[A-Za-z0-9_.\\-]+', label: { zh: '工作仓库', en: 'Repository' },
+      hint: { zh: '填写 owner/name。保存后会检查仓库权限并重启 dsh-superagent。', en: 'Use owner/name. Saving verifies repository access and restarts dsh-superagent.' } },
+    { key: 'authMode', type: 'select', label: { zh: '认证方式', en: 'Authentication' },
+      options: [{ value: 'app', label: { zh: 'GitHub App', en: 'GitHub App' } }, { value: 'cli', label: { zh: '原有 CLI', en: 'Legacy CLI' } }],
+      hint: { zh: '新部署推荐 GitHub App。仅在接收 GitHub 事件时需要 HTTPS Webhook。', en: 'Use a GitHub App for new deployments. An HTTPS webhook is only required to receive GitHub events.' } },
+    { key: 'auth', type: 'text', label: { zh: 'App 连接名', en: 'App connection name' }, required: true, pattern: '[A-Za-z0-9][A-Za-z0-9_.\\-]{0,99}',
+      hint: { zh: '填写部署时配置的连接名，例如 team-app。私钥和 Webhook 密钥只保存在服务端。', en: 'Enter the connection name configured on the host, such as team-app. Keep the private key and webhook secret on the server.' } },
+    { key: 'appBot', type: 'fact', label: { zh: 'Bot 账号与用户 ID', en: 'Bot account and user ID' } },
+    { key: 'appInstallation', type: 'fact', label: { zh: '安装账号与安装 ID', en: 'Installation account and ID' } },
+    { key: 'appRepository', type: 'fact', label: { zh: '已授权仓库与 ID', en: 'Authorized repository and ID' } },
+    { key: 'appPermissions', type: 'fact', label: { zh: '已授予的权限', en: 'Granted permissions' } },
     { key: 'cli', type: 'text', label: { zh: '智能体的 GitHub CLI', en: 'Agent GitHub CLI' },
       hint: { zh: '命令名或绝对路径，通常是用 GH_CONFIG_DIR 登录智能体账号的 gh 包装脚本。智能体以它登录的账号行事，执行器以 gh 调用它。保存时检查它登录的账号能否推送到仓库，然后重启 dsh-superagent。', en: 'A command name or absolute path, usually a gh wrapper signed in to the agent account through GH_CONFIG_DIR. The agent acts as the account it is signed in to, and the Executor calls it as gh. Saving checks that this account can push to the repository, then restarts dsh-superagent.' } },
     { key: 'pollSeconds', type: 'number', advanced: true, min: 60, max: 3600, label: { zh: '轮询间隔 / 秒', en: 'Polling interval / seconds' }, hint: { zh: 'GitHub 要求更长间隔时以 GitHub 为准。', en: 'A longer interval requested by GitHub wins.' } },
@@ -91,8 +105,8 @@ export const githubKind: SourceKind<GithubConfig> = {
   },
   environment: {
     variables: [
-      { key: 'DSH_SUPERAGENT_GITHUB_REPOSITORY', description: { zh: '这个来源监听的仓库，owner/name。智能体在这里开的 PR，分支最后一段是 DSH_SUPERAGENT_NAME 时（例如 agent/$DSH_SUPERAGENT_NAME）会关联到工单', en: 'The repository this Source watches, as owner/name. A PR the agent opens here from a branch whose last path segment is DSH_SUPERAGENT_NAME (for example agent/$DSH_SUPERAGENT_NAME) binds to the ticket' } },
-      { key: 'DSH_SUPERAGENT_GITHUB_ACCOUNT', description: { zh: '智能体的 GitHub 账号；gh 以它登录，除自动合并外的 GitHub 操作都用 gh，不用其他账号或凭据', en: 'The agent\'s GitHub account. gh is signed in to it; use gh for every GitHub operation except auto-merge, and never another account or credential' } },
+      { key: 'DSH_SUPERAGENT_GITHUB_REPOSITORY', description: { zh: '工作仓库，owner/name。智能体在这里开的 PR，分支最后一段是 DSH_SUPERAGENT_NAME 时（例如 agent/$DSH_SUPERAGENT_NAME）会关联到工单', en: 'The working repository, as owner/name. A PR the agent opens here from a branch whose last path segment is DSH_SUPERAGENT_NAME (for example agent/$DSH_SUPERAGENT_NAME) binds to the ticket' } },
+      { key: 'DSH_SUPERAGENT_GITHUB_ACCOUNT', description: { zh: '智能体的 GitHub 身份。只用已配置的 gh 账号，遵循当前部署的合并规则', en: 'Use only this configured GitHub identity with gh and follow the deployment’s merge rules' } },
       { key: 'DSH_SUPERAGENT_GITHUB_COMMIT_EMAIL', description: { zh: '智能体账号的提交邮箱。这里的 git 没有身份：按提示词写明的作者提交，没有写明时用智能体账号和这个邮箱', en: 'Commit email of the agent\'s account. git has no identity here: commit as the author these instructions name, or as the agent\'s account with this email when they name none' } },
       { key: 'DSH_SUPERAGENT_GITHUB_NUMBER', description: { zh: '接下工单的 Issue 或 PR 编号；工单不是从 GitHub 来的时为空', en: 'Number of the Issue or PR that started the ticket; empty when the ticket did not start on GitHub' } },
       { key: 'DSH_SUPERAGENT_GITHUB_PR_HEAD', description: { zh: '接下工单的 PR 的 head 引用 refs/pull/<编号>/head；不是 PR 时为空', en: 'Head ref refs/pull/<number>/head of the PR that started the ticket; empty when it was not a PR' } },
@@ -103,19 +117,24 @@ export const githubKind: SourceKind<GithubConfig> = {
         DSH_SUPERAGENT_GITHUB_PR_HEAD: number && trigger?.meta.isPr === true ? `refs/pull/${number}/head` : '' }
     },
   },
-  facts: (deployment): Record<string, Localized | string> => deployment ? {
-    cli: { zh: `当前账号 @${deployment.github.login}`, en: `Current account @${deployment.github.login}` },
-  } : {},
+  facts: (deployment): Record<string, Localized | string> => {
+    if (!deployment) return {}
+    const { app, login } = deployment.github
+    if (!app) return { cli: { zh: `当前账号 @${login}`, en: `Current account @${login}` } }
+    return { appBot: `@${login} · ${app.botId}`, appInstallation: `${app.account} · ${app.installationId}`,
+      appRepository: `${deployment.repository} · ${app.repositoryId}`,
+      appPermissions: Object.entries(app.permissions).sort().map(([name, level]) => `${name} ${level}`).join(' · ') }
+  },
 }
 export const name = 'dsh-superagent-github'
-export const inject = ['orchestrator']
+export const inject = ['orchestrator', 'webServer']
 export function apply(ctx: Context): void {
   ctx.effect(() => ctx.orchestrator.sources.register(githubKind), 'github: source kind')
   ctx.effect(() => {
     const source = sourceContext(ctx.orchestrator, githubKind)
     const controller = new AbortController()
     // Unhandled rejections terminate the DSH process, so a failure escaping the polling loop is reported as source health instead.
-    const running = watch(source, controller.signal)
+    const running = watch(source, controller.signal, ctx.webServer, ctx.orchestrator.sources.changes)
       .catch((error: unknown) => { source.report('github', { state: 'error', detail: String(error) }) })
     return async () => { controller.abort(); await running }
   })
@@ -124,26 +143,167 @@ export function apply(ctx: Context): void {
 export function pollFailure(failures: number, threshold: number, error: unknown): Health | undefined {
   return failures >= threshold ? health('error', 'pollFailures', { count: String(failures), error: String(error) }) : undefined
 }
-async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
-  let interval = 60
-  let failures = 0
+function untilAborted(signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve()
+  return new Promise(resolve => signal.addEventListener('abort', () => resolve(), { once: true }))
+}
+/** Each enabled period owns its reads and HTTP route. Disabling intake never stops the worker's identity. */
+async function watch(ctx: SourceContext, signal: AbortSignal, server: Context['webServer'], changes: EventTarget): Promise<void> {
   await ctx.ready
   // Setup restarts dsh-superagent once it resolves the accounts; until then nothing is polled.
   if (!ctx.configured()) { ctx.report('github', health('paused', 'setupPending')); return }
+  if (signal.aborted) return
+  const app = ctx.deployment.github.app
+  // Startup verified the installation. A suspended installation cannot pass setup.
+  if (app && !app.signal.aborted) ctx.state.set(KV.github.access(githubBinding(app)), undefined)
+  let first = true
+  while (!signal.aborted) {
+    const enabled = !!ctx.config(SOURCE), webhook = app?.webhook
+    const change = new AbortController()
+    const active = AbortSignal.any([signal, change.signal])
+    changes.addEventListener(SOURCE, () => {
+      if (enabled !== !!ctx.config(SOURCE) || webhook !== app?.webhook) change.abort()
+    }, { signal: active })
+    if (!enabled) {
+      ctx.report(SOURCE, health('paused', 'sourceOff'))
+      await untilAborted(active)
+    } else if (!app) await watchCli(ctx, active)
+    else if (!webhook) {
+      ctx.report(SOURCE, { state: 'error', detail: 'GitHub webhook is not configured' })
+      await untilAborted(active)
+    } else {
+      // If access was stopped before intake went off, verify the live identity before resuming pending work.
+      if (!first && app.signal.aborted) ctx.state.set(KV.github.access(githubBinding(app)), 'recheck')
+      await watchApp(ctx, server, active)
+    }
+    first = false
+  }
+}
+async function watchCli(ctx: SourceContext, signal: AbortSignal): Promise<void> {
+  let interval = 60
+  let failures = 0
   while (!signal.aborted) {
     const config = ctx.config<GithubConfig>(SOURCE)
+    if (!config) return
     try {
-      if (config) interval = await pollRound(ctx, signal)
-      else ctx.report('github', health('paused', 'sourceOff'))
+      interval = await pollRound(ctx, signal)
       failures = 0
     } catch (error) {
       failures += 1
-      const failed = pollFailure(failures, config?.failuresBeforeError ?? 1, error)
+      const failed = pollFailure(failures, config.failuresBeforeError, error)
       if (!signal.aborted && failed) ctx.report('github', failed)
     }
     await pause(Math.max(interval, ctx.config<GithubConfig>(SOURCE)?.pollSeconds ?? 60) * 1000, signal)
   }
 }
+/** Consume only stored webhooks. Sleep until intake, a settings change, shutdown or a pending retry. */
+async function watchApp(ctx: SourceContext, server: Context['webServer'], signal: AbortSignal) {
+  const app = ctx.deployment.github.app!
+  let wake = new AbortController()
+  const notify = () => wake.abort()
+  const inbox = githubInbox(ctx, app, signal, notify)
+  const unregister = server.register({ kind: 'exact', path: githubWebhookPath, handler: inbox.handler })
+  signal.addEventListener('abort', unregister, { once: true })
+  const access = KV.github.access(inbox.binding)
+  let grantFailures = 0
+  try {
+    while (!signal.aborted) {
+      wake = new AbortController()
+      let retryAt: number | undefined
+      try {
+        const refreshed = new Set<string>()
+        const pending = await inbox.drain(delivery => consumeGithub(ctx, delivery, signal, refreshed))
+        if (signal.aborted) break
+        if (app.signal.aborted) throw new Error('GitHub App access stopped')
+        grantFailures = 0
+        const last = ctx.state.get(inbox.lastDelivery)
+        if (!ctx.config(SOURCE)) ctx.report(SOURCE, health('paused', 'sourceOff'))
+        else if (!last) ctx.report(SOURCE, { state: 'paused', detail: 'Waiting for a signed GitHub webhook. Send a ping or redeliver an event.' })
+        else if (pending) {
+          retryAt = pending.due
+          ctx.report(SOURCE, { state: 'error', detail: `${pending.count} GitHub webhook deliveries awaiting retry` })
+        } else ctx.report(SOURCE, { state: 'ready', detail: 'Last signed webhook ' + new Date(last).toISOString(), at: new Date(last).toISOString() })
+      } catch (error) {
+        if (signal.aborted) break
+        if (ctx.state.get(access) === 'recheck') retryAt = Date.now() + Math.min(300_000, 5000 * 2 ** grantFailures++)
+        ctx.report(SOURCE, { state: 'error', detail: error instanceof Error ? error.message : 'GitHub webhook processing failed' })
+      }
+      const until = AbortSignal.any([signal, wake.signal])
+      if (until.aborted) continue
+      if (retryAt !== undefined) await pause(Math.max(0, retryAt - Date.now()), until)
+      else await untilAborted(until)
+    }
+  } finally {
+    if (!signal.aborted) {
+      signal.removeEventListener('abort', unregister)
+      unregister()
+    }
+  }
+}
+
+const ciEvents = new Set(['check_run', 'check_suite', 'status'])
+const checkTarget = z.object({
+  head_sha: z.string(), head_branch: z.string().nullish(), check_suite: z.object({ head_branch: z.string().nullish() }).nullish(),
+  pull_requests: z.array(z.object({ number: z.number().int().positive() })).nullish(),
+})
+/** Read only the commit and tracked PRs named by this event. Status events carry a SHA without PR numbers. */
+async function consumeCi(ctx: SourceContext, { event, payload }: GithubWebhookDelivery, round: Round, config: GithubConfig,
+  refreshed: Set<string>) {
+  const target = event === 'status' ? undefined : checkTarget.safeParse(payload[event]).data
+  const sha = target?.head_sha ?? (event === 'status' ? payload.sha : undefined)
+  if (typeof sha !== 'string' || !sha) return
+  const named = new Set(target?.pull_requests?.map(pr => pr.number))
+  const followed = new Set(ctx.tickets.open().flatMap(ticket => pullsOf(ticket, true)))
+  for (const number of followed) {
+    if (stopped(ctx, round)) return
+    const key = number + ':' + sha
+    if (refreshed.has(key) || (!named.has(number) && ctx.threads.get(`github:${number}`)?.meta.headSha !== sha)) continue
+    const pr = await readPull(ctx, number, round.signal)
+    if (pr.state === 'open' && pr.head.sha === sha) {
+      ctx.threads.patch(`github:${number}`, { headSha: sha })
+      await pollChecks(ctx, round, number, pr)
+    }
+    refreshed.add(key)
+  }
+  if (!config.observeCi || refreshed.has('branch:' + sha) || stopped(ctx, round)) return
+  const branch = z.object({ default_branch: z.string() }).safeParse(payload.repository).data?.default_branch
+  const checked = target?.head_branch ?? target?.check_suite?.head_branch
+  if (branch && checked && branch !== checked) return
+  await pollBranchCi(ctx, round, sha, branch)
+  refreshed.add('branch:' + sha)
+}
+
+export async function consumeGithub(ctx: SourceContext, delivery: GithubWebhookDelivery, signal?: AbortSignal, refreshed = new Set<string>()) {
+  const { event, payload } = delivery
+  const config = ctx.config<GithubConfig>(SOURCE)
+  const app = ctx.deployment.github.app
+  if (!config || !app || app.signal.aborted || signal?.aborted) throw new Error('GitHub App unavailable')
+  const round = newRound(signal)
+  if (ciEvents.has(event)) return consumeCi(ctx, delivery, round, config, refreshed)
+  if (event === 'pull_request') {
+    const number = z.number().int().positive().parse(payload.number ?? (payload.pull_request as { number?: unknown } | undefined)?.number)
+    // Even a Bot opening its own PR needs to bind the existing ticket. Use the current state for late deliveries.
+    const pr = await pull(ctx, round, number)
+    if (pr.state === 'open' && ctx.tickets.open().some(ticket => pullsOf(ticket, true).includes(number))) {
+      ctx.threads.patch(`github:${number}`, { headSha: pr.head.sha })
+      await pollChecks(ctx, round, number, pr)
+      refreshed.add(number + ':' + pr.head.sha)
+    }
+  }
+  const trigger = await githubWebhookTrigger(event, payload, ctx.deployment.github, ctx.commands.withSignal(signal))
+  if (trigger && !stopped(ctx, round)) await receiveApp(ctx, trigger, config)
+}
+
+/** Off by default, repository-wide observation must not admit incidental unaddressed messages on unrelated threads. */
+async function receiveApp(ctx: SourceContext, trigger: Trigger, config: GithubConfig) {
+  const row = scopeOf(trigger.meta)
+  const number = Number(trigger.meta.number)
+  if (!trigger.text || ctx.triggers.get(trigger.id) || (!trigger.addressed && !(row && config[OBSERVED[row]])
+    && !ctx.threads.get(`github:${number}`)?.subscriptions.length)) return
+  await ctx.receive(trigger)
+  if (row === 'issues' || row === 'pulls') nameThread(ctx, number, trigger.text.split('\n')[0]!)
+}
+
 interface Round {
   started: string; signal?: AbortSignal | undefined
   pulls: Map<number, Promise<Pull>>; read: Set<number>; failures: string[]; dropped: number[]; abandoned: number[]
@@ -151,7 +311,7 @@ interface Round {
 }
 const newRound = (signal?: AbortSignal): Round => ({ started: new Date().toISOString(), signal, pulls: new Map(), read: new Set(),
   failures: [], dropped: [], abandoned: [], tally: { skipped: 0 } })
-const stopped = (ctx: SourceContext, round: Round): boolean => !!round.signal?.aborted || !ctx.config(SOURCE)
+const stopped = (ctx: SourceContext, round: Round): boolean => !!round.signal?.aborted || !!ctx.deployment.github.app?.signal.aborted || !ctx.config(SOURCE)
 export interface Retry { since: string; pr: boolean; failedAt?: string; attempts?: number }
 const RETRY_WINDOW_MS = 24 * 3600_000
 /** True when GitHub returns HTTP 410 (Gone); HTTP 404 is retried because it can indicate revoked access to a private repository. */
@@ -248,11 +408,12 @@ async function readStream(ctx: SourceContext, round: Round, id: string, path: st
   ctx.state.set(name, { since: next, started, ...etag && next === since ? { etag } : {} })
 }
 /** Polls default-branch CI checks, emitting a trigger only when the set of failing checks changes after the initial baseline. */
-async function pollBranchCi(ctx: SourceContext, round: Round): Promise<void> {
+async function pollBranchCi(ctx: SourceContext, round: Round, expectedSha?: string, defaultBranch?: string): Promise<void> {
   const commands = ctx.commands.withSignal(round.signal)
-  const { default_branch: branch } = await commands.api(z.looseObject({ default_branch: z.string() }), '')
+  const branch = defaultBranch ?? (await commands.api(z.looseObject({ default_branch: z.string() }), '')).default_branch
   const head = await commands.api(z.looseObject({ sha: z.string() }), `commits/${encodeURIComponent(branch)}`)
-  const snapshot = await pullChecks(commands, head.sha, round.tally)
+  if (expectedSha && head.sha !== expectedSha) return
+  const snapshot = await checks(ctx, round, head.sha)
   const previous = ctx.state.get(KV.github.branchCi)
   // The first observation after switching on or renaming the default branch establishes the baseline.
   const known = previous?.branch === branch ? previous.failures : undefined
@@ -278,6 +439,7 @@ async function pollBranchCi(ctx: SourceContext, round: Round): Promise<void> {
  * @returns the polling interval requested by GitHub, in seconds.
  */
 export async function pollRound(ctx: SourceContext, signal?: AbortSignal): Promise<number> {
+  if (ctx.deployment.github.app) throw new Error('Polling requires a legacy GitHub CLI account')
   const round = newRound(signal)
   const notified = await pollNotifications(ctx, round).then(value => ({ value }), (error: unknown) => ({ error }))
   await pollRepository(ctx, round)
@@ -376,7 +538,11 @@ async function readNotified(ctx: SourceContext, round: Round, number: number, it
 function pull(ctx: SourceContext, round: Round, number: number): Promise<Pull> {
   let read = round.pulls.get(number)
   if (!read) {
-    read = readPull(ctx, number, round.signal).then(async pr => { await observePull(ctx, pr); return pr })
+    read = readPull(ctx, number, round.signal).then(async pr => {
+      if (stopped(ctx, round)) throw new Error('The GitHub Source stopped during the read')
+      await observePull(ctx, pr)
+      return pr
+    })
     round.pulls.set(number, read)
   }
   return read
@@ -411,9 +577,16 @@ export async function pollTicketPulls(ctx: SourceContext, signal?: AbortSignal, 
     } catch (error) { if (!stopped(ctx, round)) failed(ctx, round, number, error) }
   }
 }
+/** Never publish a false recovery or overwrite the last known baseline after an incomplete App read. */
+async function checks(ctx: SourceContext, round: Round, sha: string) {
+  const skipped = round.tally.skipped
+  const snapshot = await pullChecks(ctx.commands.withSignal(round.signal), sha, round.tally)
+  if (ctx.deployment.github.app && (round.tally.skipped !== skipped || stopped(ctx, round))) throw new Error('Incomplete CI snapshot')
+  return snapshot
+}
 /** Polls a PR's CI checks; only changes after the first baseline observation become Triggers. */
 async function pollChecks(ctx: SourceContext, round: Round, number: number, pr: Pull): Promise<void> {
-  const snapshot = await pullChecks(ctx.commands.withSignal(round.signal), pr.head.sha, round.tally)
+  const snapshot = await checks(ctx, round, pr.head.sha)
   const fingerprint = key(JSON.stringify(snapshot))
   const previous = ctx.state.get(KV.github.ci(number))
   if (previous?.fingerprint === fingerprint) return

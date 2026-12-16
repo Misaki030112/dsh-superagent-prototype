@@ -24,6 +24,8 @@ it('keeps a person\'s own value where another save changed the same setting, and
 })
 
 it('saves the Eval block on the Policy settings and the Executor with its execution environment on the Execution settings, each against its own revision', async () => {
+  server.settings.sources.feishu!.enabled = false
+  server.settings.sources.github!.enabled = false
   await mount()
   await click(zh['tab.eval'])
   await click(find(zh['tab.settings'], '.dt-status-head button'))
@@ -42,9 +44,9 @@ it('saves the Eval block on the Policy settings and the Executor with its execut
   const prepare = field<HTMLTextAreaElement>(zh.prepareCommand)
   await type(prepare, 'git worktree add ')
   prepare.setSelectionRange(17, 17)
-  await click('可用的环境变量 3')
+  await click('可用的环境变量 4')
   expect(all('.dt-table tbody tr').map(row => row.textContent)).toEqual(['DSH_SUPERAGENT_DIR工单的执行目录执行器', 'DSH_SUPERAGENT_NAME工单短名执行器',
-    'DSH_SUPERAGENT_GITHUB_REPOSITORY仓库GitHub · 已关闭'])
+    'DSH_SUPERAGENT_FEISHU_BOT飞书机器人飞书 · 已关闭', 'DSH_SUPERAGENT_GITHUB_REPOSITORY仓库GitHub'])
   await click('DSH_SUPERAGENT_DIR')
   expect(field<HTMLTextAreaElement>(zh.prepareCommand).value).toBe('git worktree add "$DSH_SUPERAGENT_DIR"')
   await type(field<HTMLInputElement>(zh.blockedCommands), 'gh-personal  gh.other')

@@ -54,6 +54,7 @@ it('shows a Ticket with its stage, its Mandate details with the Trigger and Deci
   await mount()
   await click(all('.dt-open').find(button => button.textContent === '修复回归')!)
   expect(document.querySelector('.dt-page-title h2')?.textContent).toBe('修复回归')
+  expect(text()).not.toContain(zh.ticketPullsRefresh)
   // Progress is in the Channels and the Session, so the page has no report section.
   expect(all('.dt-section-title').map(title => title.querySelector('.dt-section-name')?.textContent)).toEqual(['授权详情', '未送达的输入', '订阅的线程'])
   expect(document.querySelector('.dt-status-line .dt-stage')?.textContent).toBe(zh.executingLabel)
@@ -106,6 +107,27 @@ it('links a question to its Channel, folds consecutive automated messages among 
   expect(tip.closest('.dt-field')!.textContent).not.toContain('到期后记为未完成')
   await act(async () => { tip.dispatchEvent(new MouseEvent('mouseout', { bubbles: true })) })
   expect(document.querySelector('[role="tooltip"]')).toBeNull()
+})
+
+it('only checks linked PRs after a click, even while GitHub intake is off, and keeps the Ticket stage unchanged', async () => {
+  server.settings.sources.github = { enabled: false, config: {} }
+  server.ticketDetails.t1 = { ...server.ticketDetails.t1!, stage: 'person', action: 'review',
+    pulls: [42, 43, 44].map(number => ({ number, url: `https://github.com/acme/widgets/pull/${number}` })) }
+  server.pullStates = { 42: 'open', 43: 'closed' }
+  const checks = () => server.requests.filter(request => request.path === 'tickets/t1/pulls')
+  at({ page: 'execution', id: 't1' })
+  await mount()
+  expect(checks()).toHaveLength(0)
+  expect(all('.dt-section a').map(link => link.getAttribute('href'))).toContain('https://github.com/acme/widgets/pull/42')
+  await click(zh.ticketPullsRefresh)
+  expect(checks()).toMatchObject([{ method: 'GET' }])
+  for (const state of ['ticketPull.open', 'ticketPull.closed', 'ticketPull.unavailable'] as const) expect(text()).toContain(zh[state])
+  server.pullStates[42] = 'merged'
+  await click(zh.ticketPullsRefresh)
+  expect(checks()).toHaveLength(2)
+  expect(text()).toContain(zh['ticketPull.merged'])
+  expect(text()).not.toContain(zh['ticketPull.open'])
+  expect(document.querySelector('.dt-status-line .dt-stage')?.textContent).toBe(zh['stage.review'])
 })
 
 it('offers a Ticket awaiting review its review place and Session in the page head', async () => {

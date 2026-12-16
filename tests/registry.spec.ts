@@ -8,6 +8,7 @@ import type { OutboundMessage } from '../src/core/index.ts'
 import { Commands } from '../src/infra/commands.ts'
 import { HealthBoard } from '../src/infra/health.ts'
 import { sourceContextOf, type SourceContextDeps } from '../src/app/source-context.ts'
+import { declaredVariables, environmentOf } from '../src/app/execution-environment.ts'
 import { feishuChannel, feishuTrigger, feishuTriggerId } from '../src/sources/feishu-trigger.ts'
 import { testDeployment } from './fixtures/deployment.ts'
 import { feishuKind } from '../src/sources/feishu.ts'
@@ -25,11 +26,36 @@ describe('Source registry', () => {
     const sources = new SourceRegistry(() => settings)
     sources.register(probe); sources.register(githubKind)
     expect(sources.instances()).toEqual([
-      { id: 'github', kind: 'github', enabled: true, config: { repository: '', cli: '', pollSeconds: 60, failuresBeforeError: 3,
+      { id: 'github', kind: 'github', enabled: false, config: { repository: '', cli: '', pollSeconds: 60, failuresBeforeError: 3,
         observeIssues: false, observePulls: false, observeComments: false, observeCi: false }, installed: true },
       { id: 'probe', kind: 'probe', enabled: false, config: { interval: 9 }, installed: true },
       { id: 'retired', kind: 'retired', enabled: true, config: { x: 1 }, installed: false },
     ])
+  })
+  it('keeps the GitHub execution identity and replies independent of intake, while rejecting invalid configuration', () => {
+    const settings = SettingsSchema.parse({ sources: { feishu: { enabled: false, config: {} } } })
+    const sources = new SourceRegistry(() => settings)
+    sources.register(githubKind); sources.register(feishuKind)
+    const input = { source: 'github', meta: { kind: 'issue' } }
+    const channel = { source: 'github', address: { number: '7' } }
+    expect(sources.scope(input)).toEqual({ listened: false, reason: 'source_disabled' })
+    settings.sources.github = { enabled: true, config: { observeIssues: true } }
+    expect(sources.scope(input)).toEqual({ listened: true, row: 'issues', observed: true })
+    settings.sources.github.enabled = false
+    expect(sources.scope(input)).toEqual({ listened: false, reason: 'source_disabled' })
+    expect(sources.canSend('github')).toBe(true)
+    expect(sources.channelAllowed(channel)).toBe(true)
+    expect(sources.canSend('feishu')).toBe(false)
+    expect(sources.canSend('missing')).toBe(false)
+    expect(declaredVariables(sources).map(group => [group.owner, group.enabled])).toEqual([
+      ['executor', true], ['feishu', false], ['github', true],
+    ])
+    expect(environmentOf({ deployment: testDeployment(), sources, settings })).toContainEqual(
+      expect.objectContaining({ key: 'DSH_SUPERAGENT_GITHUB_REPOSITORY', value: 'acme/widgets' }))
+    settings.sources.github.config.observeIssues = 'invalid'
+    expect(sources.canSend('github')).toBe(false)
+    expect(sources.channelAllowed(channel)).toBe(false)
+    expect(sources.environments()).toEqual([])
   })
   it('validates submitted instances with the kind schema and refuses kinds that are not installed', () => {
     const sources = new SourceRegistry(() => SettingsSchema.parse({}))
